@@ -1,0 +1,253 @@
+--- a/ipcr-wire.h
++++ b/ipcr-wire.h
+@@ -30,7 +30,8 @@
+ 	u32 hellos, announcements, requests, responses, ignored;
+ 	bool selected, active, empty, online, scanned;
+ 	bool attempted, physical, clear, blocked;
+-	u32 stage, samples;
++	bool low_attempted, unregistered, rechecking;
++	u32 stage, samples, mode;
+ 	u16 txn, message;
+ 	u32 index, length;
+ 	u8 reply[REPLY_MAX];
+@@ -248,24 +249,18 @@
+ 	return ok && seen && (!valid || count == valid);
+ }
+ 
++#include "pr-gates.h"
++
+ static void ipcr_clear(struct ipcr_session *s)
+ {
+-	if (s->active && s->index != NAS) {
+-		if (s->message == 0x2e)
+-			s->blocked = true;
+-		s->stage = s->samples = 0;
+-		s->clear = false;
+-	}
++	if (s->active && (s->index != NAS || s->message == 0x24))
++		pr_inhibit(s);
+ 	s->active = false;
+ 	s->length = 0;
+ 	memzero_explicit(s->reply, sizeof(s->reply));
+ }
+ 
+-#include "pr-gates.h"
+-
+-/* Two further messages, with a fixed normal-operation value and two
+- * independent empty tray indications required for the mode change.
+- */
++/* Only fixed, single-use transitions with fresh UIM, DMS and NAS evidence. */
+ static int ipcr_request(struct ipcr_session *s, const u8 *q, u32 n, u8 *out)
+ {
+ 	int k, len;
+@@ -285,12 +280,22 @@
+ 			return -EAGAIN;
+ 		s->selected = true;
+ 	}
+-	if (s->requests >= 24 || s->pending[k] >= 10)
++	if (s->requests >= 27 || s->pending[k] >= 10)
+ 		return -EDQUOT;
+-	if (msg == 0x2e && (!pr_can_request(s) || s->online || s->attempted || s->scanned))
+-		return -EPERM;
+-	if (msg == 0x21) {
+-		if (!pr_can_request(s) || !s->online || s->scanned)
++	if (msg == 0x2e) {
++		if (!pr_can_request(s) || s->attempted)
++			return -EPERM;
++		if (q[11] == 1) {
++			if (s->low_attempted || s->mode != 5)
++				return -EPERM;
++			s->low_attempted = true;
++		} else {
++			if (s->mode != 1 && (s->mode != 3 || s->low_attempted))
++				return -EPERM;
++			s->attempted = true;
++		}
++	} else if (msg == 0x21) {
++		if (!pr_can_request(s) || !s->online)
+ 			return -EPERM;
+ 		s->scanned = true;
+ 	}
+--- a/pr-gates.h
++++ b/pr-gates.h
+@@ -1,17 +1,47 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+-/* Extra predicates for the separate K40 configuration trial. A service
+- * error, invalid UIM flag, missing physical slot or restriction is not
+- * permission to request normal operation or network discovery.
++/* Two identical, complete observations and an immediately preceding
++ * serving-system reply are required for each single-use operation.
+  */
+ static bool pr_can_request(const struct ipcr_session *s)
+ {
+-	return !s->stage && s->empty && s->physical && s->clear && s->samples >= 2 && !s->blocked;
++	return !s->stage && s->empty && s->physical && s->clear && s->samples == 2 &&
++		s->unregistered && !s->blocked && !s->scanned;
++}
++
++static void pr_forget(struct ipcr_session *s)
++{
++	s->stage = s->samples = 0;
++	s->mode = ~0U;
++	s->empty = s->physical = s->clear = s->online = s->unregistered = false;
++}
++
++static void pr_inhibit(struct ipcr_session *s)
++{
++	pr_forget(s);
++	s->blocked = true;
+ }
+ 
+ static void pr_before(struct ipcr_session *s, u32 k, u16 msg)
+ {
++	/* A trial already online may recheck both groups before searching. */
++	if (k == UIM && msg == 0x2f && s->online && pr_can_request(s) &&
++	    !s->attempted && !s->rechecking) {
++		s->rechecking = true;
++		pr_forget(s);
++	}
++	s->unregistered = false;
++	if (s->blocked)
++		return;
++	if (msg == 0x2e || msg == 0x21) {
++		pr_forget(s);
++		return;
++	}
+ 	if (k == UIM) {
+ 		if (msg == 0x2f) {
++			if (s->stage || s->samples >= 2) {
++				pr_inhibit(s);
++				return;
++			}
+ 			s->clear = s->online = false;
+ 			s->empty = false;
+ 			s->physical = false;
+@@ -20,17 +50,12 @@
+ 			s->physical = false;
+ 			s->stage = s->stage == 2 ? 3 : 0;
+ 		}
+-	}
+-	if (k == DMS) {
++	} else if (k == DMS) {
+ 		s->online = false;
+ 		s->clear = false;
+-		if (msg == 0x2e) {
+-			s->attempted = true;
+-			s->samples = 0;
+-			s->stage = 0;
+-		} else {
+-			s->stage = s->stage == 4 ? 5 : 0;
+-		}
++		s->stage = s->stage == 4 ? 5 : 0;
++	} else if (s->stage || s->samples == 1) {
++		pr_inhibit(s);
+ 	}
+ }
+ 
+@@ -51,10 +76,10 @@
+ 
+ static void pr_after(struct ipcr_session *s, const u8 *b, u32 n)
+ {
+-	u32 offset = 7, seen = 0, mode = ~0U;
++	u32 offset = 7, seen[8] = {}, mode = ~0U;
+ 	bool success = false, value = false;
+ 
+-	if (s->index == NAS)
++	if (s->blocked || s->scanned)
+ 		return;
+ 	while (offset < n) {
+ 		u32 tag, len;
+@@ -68,13 +93,25 @@
+ 		if (len > n - offset)
+ 			goto bad;
+ 		v = b + offset;
+-		if (tag < 32) {
+-			if (seen & (1U << tag))
++		if (seen[tag / 32] & (1U << (tag % 32)))
++			goto bad;
++		seen[tag / 32] |= 1U << (tag % 32);
++		if (tag == 2) {
++			if (len != 4)
+ 				goto bad;
+-			seen |= 1U << tag;
+-		}
+-		if (tag == 2) {
+-			success = len == 4 && !get_unaligned_le32(v);
++			success = !get_unaligned_le32(v);
++			/* Even optional signal queries must honour restrictions. */
++			switch (get_unaligned_le16(v + 2)) {
++			case 69:
++			case 79:
++			case 82:
++			case 83:
++			case 98:
++			case 115:
++				goto bad;
++			}
++		} else if (s->index == NAS && s->message == 0x24 && tag == 1) {
++			value = len >= 5 && len == 5U + v[4] && (v[0] == 0 || v[0] == 2);
+ 		} else if (s->index == UIM && tag == 0x10) {
+ 			if (s->message == 0x47)
+ 				value = pr_physical(v, len);
+@@ -85,13 +122,19 @@
+ 				mode = *v;
+ 			if ((tag == 0x10 && (len != 2 || get_unaligned_le16(v))) ||
+ 			    (tag == 0x11 && (len != 1 || *v)))
+-				s->blocked = true;
++				goto bad;
+ 		}
+ 		offset += len;
+ 	}
++	if (s->index == NAS && s->message != 0x24)
++		return;
+ 	if (!success)
+ 		goto bad;
+-	if (s->index == UIM) {
++	if (s->index == NAS) {
++		if (!value)
++			goto bad;
++		s->unregistered = s->samples == 2 && !s->stage;
++	} else if (s->index == UIM) {
+ 		if (!value)
+ 			goto bad;
+ 		if (s->message == 0x2f && s->stage == 1) {
+@@ -104,27 +147,27 @@
+ 			goto bad;
+ 		}
+ 	} else if (s->message == 0x2d) {
+-		s->clear = !s->blocked && (mode == 0 || mode == 1 || mode == 3);
+-		s->online = mode == 0 && s->clear;
+-		if (s->stage == 5 && s->clear && s->empty && s->physical)
+-			s->samples++;
+-		else
+-			s->samples = 0;
++		if (s->stage != 5 || !s->empty || !s->physical ||
++		    (mode != 0 && mode != 1 && mode != 3 && mode != 5) ||
++		    (s->samples && s->mode != mode) ||
++		    ((s->attempted || s->rechecking) && mode != 0) ||
++		    (s->low_attempted && !s->attempted && mode != 1))
++			goto bad;
++		s->mode = mode;
++		s->clear = true;
++		s->online = mode == 0;
++		s->samples++;
+ 		s->stage = 0;
+ 	}
+ 	return;
+ bad:
+-	s->stage = s->samples = 0;
+-	s->clear = false;
+-	s->online = false;
+-	if (s->message == 0x2e)
+-		s->blocked = true;
++	pr_inhibit(s);
+ }
+ 
+ static bool pr_valid_query(int k, const u8 *q, u32 n, u16 msg)
+ {
+ 	if (n == 12 && k == DMS && msg == 0x2e)
+-		return !memcmp(q + 6, "\004\000\001\001\000\000", 6);
++		return !memcmp(q + 6, "\004\000\001\001\000", 5) && q[11] <= 1;
+ 	if (n != 8 || q[6] || q[7])
+ 		return false;
+ 	return (k == UIM && (msg == 0x2f || msg == 0x47)) ||

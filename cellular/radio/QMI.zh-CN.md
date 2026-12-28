@@ -24,6 +24,25 @@
 
 功率只取独立测量消息报告的有效 dBm 字段。`readings=0` 表示没有可用读数。新版对 `0x004f` 的 TD-SCDMA 单字节字段 `0x15` 按 [qmicli 的 RSCP 解释](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/qmicli/qmicli-nas.c#L518-L585)，不再记作 RSSI。旧版本源码和摘要保留以便复查。
 
+## 临时低功耗与在线复核
+
+[第七轮](../../docs/X55_RADIO.zh-CN.md#第七轮确认流控格式)中，三项服务持续可用，DMS 连续 5 次报告 `shutting_down`。这只说明收到的模式值为 5。[同机型移植的 DMS 时序](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c#L4098-L4133)提供了一条可单独验证的线索。在模式 5 时先请求临时低功耗，再检查状态。该移植还有其他初始化步骤，不能从它的结果推断此处的两条标准命令足以让基带上线。
+
+[新试验程序](power_probe.py)与[驱动](power-gates.patch)仅允许两种固定的 [DMS Set Operating Mode](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-dms.json#L477-L488) 请求。模式 1 是[临时低功耗](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/libqmi-glib/qmi-enums-dms.h#L170-L197)，模式 6 是持久低功耗，试验不会请求后者。沿用[上一轮](RAM_SERVICE.zh-CN.md)的原厂文件只读和两个临时对象限制。没有卡槽切换、设置 PIN、选择运营商、注册、拨号或数据命令。
+
+| 阶段 | 允许的动作 |
+| --- | --- |
+| 首轮连续两次模式 5 | 请求一次临时低功耗。即使设置返回成功，下一轮也必须两次实测为 1 |
+| 首轮连续两次模式 1 或两次模式 3，或前一步后两次实测为 1 | 请求一次在线。设置成功后重取两组包含模式的样本 |
+| 首轮两次模式 0 | 不发设置命令。手机程序仍要再取两组模式 0 和卡槽状态 |
+| 复核连续两次模式 0 | 允许一次标准 NAS 搜网，最多等 300 秒。随后读注册状态、信号和强度 |
+
+每组样本按逻辑卡、物理槽、工作模式的顺序重新查询。两个逻辑槽均须无应用且为空或 `no_atr`，两个物理槽均须明确为空。两组模式相同，基带没有报告限制，且紧接着的 NAS 注册查询须成功并明确为未注册或搜索中，才能继续。卡槽证据不足、模式不符、受限、设置失败或超时都会阻止后续设置及搜网。发现有卡或已注册直接停止。
+
+从加载 PCI 模块前计时，首组不早于第 7 秒，还须满足 AMSS 和三项服务稳定性判据。每个设置最多等 8 秒，不重试。最长路径为三轮各 6 次卡槽和模式查询、3 次注册核对、2 次模式设置、1 次搜网、3 次末尾观测，合计 27 次。单服务未获确认的请求仍最多 10 个，若未得到足够流控确认，不能发完 12 次 UIM 请求。总监测上限仍为 405 秒。
+
+[独立 C 测试](test-power-gates.c)检查驱动是否拒绝不合格或重复动作。[合成收发对照](../../tests/test_alioth_cellular_radio_power_wire.py)把手机库产生的请求和合成应答交给实际编译的驱动判据，覆盖 23 种时序。测试只校验两端行为，无法验证真实射频或基带接受哪种状态转换。
+
 ## 离线复核
 
 消息号与字段布局核对了 libqmi 1.38.0 的 [UIM](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-uim.json#L19-L92)、[DMS](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-dms.json#L448-L465)、[NAS 强度及网络搜索](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L505-L678)、[NAS 注册状态](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L731-L759)和 [NAS 信号](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L3777-L3869)定义。

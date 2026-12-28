@@ -1,6 +1,6 @@
 # Redmi K40 无卡试验记录
 
-**2026-12-28，第七轮确认了双控制端口流控，完成 8 次原厂配置传输。** 两次 NAS 查询均为 `searching`，但 5 次 DMS 模式都是 `shutting_down`，未能上线。 第四、五轮将请求开启无线电的时间从第 9.728 秒推迟到第 47.690 秒，X55M 两次均返回 `52 DEVICE_NOT_READY`。前五轮共收到 96 份匹配的 QMI 回复，当时工作模式均为 `offline`。第六轮未发查询，第七轮收到 21 份回复。未取得有效信号读数，未发出搜网请求。日用 B 槽已恢复，PCIe2 关闭。
+**2026-12-28，第八轮实测无卡上线。** K40 两次回报 `online`，随后一次主动搜网返回 `70 InvalidOperation`。没有网络列表或有效信号读数。累计 144 次 QMI 请求均有回复。已恢复日用 B 槽，PCIe2 关闭。
 
 ## 独立的临时启动
 
@@ -15,6 +15,7 @@
 | [10:21:54](../tests/fixtures/k40-x55-radio-settle.json) | `0x003`，延时采样 | 2.496 秒 | 3.607 秒 | 19/19 | 读取 0 次，拒绝 17 次写请求 |
 | [10:46:57](../tests/fixtures/k40-x55-radio-ram.json) | `0x003`，两个临时对象 | 2.508 秒 | 停止前未到齐 | 无请求 | 读 9 次，写 1 次 |
 | [11:52:58](../tests/fixtures/k40-x55-radio-flow.json) | `0x003`，双控制端口流控 | 2.508 秒 | 4.043 秒 | 21/21 | 读 15 次，写 3 次 |
+| [12:16:43](../tests/fixtures/k40-x55-radio-power.json) | `0x003`，临时低功耗后在线 | 2.491 秒 | 4.028 秒 | 27/27 | 读 15 次，写 3 次 |
 
 表里的文件请求按用户态收到的操作统计，可能包含重发。
 
@@ -99,6 +100,24 @@
 
 [同款 K40 的另一份实现](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c#L4098-L4133)在模式 5 时请求临时低功耗，再按模式处理上线。该移植使用不同的初始化步骤。第七轮没有尝试任何模式设置。
 
+## 第八轮无卡上线
+
+[本轮](../tests/fixtures/k40-x55-radio-power.json)从第 7 秒开始采样，加入一次[标准临时低功耗请求](../cellular/radio/QMI.zh-CN.md#临时低功耗与在线复核)。每次动作前都取得连续两组物理双空、逻辑双 `no_atr` 且无应用、相同模式的样本。六次观察均未报告限制。随后紧接一次注册查询。程序和驱动都限制这三个动作各最多一次。
+
+| 第几秒 | 观测 |
+| --- | --- |
+| 7.043、9.093 | 两次模式均为 `shutting_down`，随后 NAS 报告 `searching` |
+| 9.112 | 事务 8，临时低功耗请求成功 |
+| 11.166、14.266 | 两次模式均为 `low_power`，随后 NAS 报告 `not_registered` |
+| 14.353 | 事务 16，标准在线请求成功 |
+| 16.453、21.560 | **两次模式均为 `online`**。第 21.573 秒 NAS 报告 `searching`，未报告制式 |
+| 21.794 | 事务 24，首次标准 NAS 搜网收到 [70，操作无效](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/libqmi-glib/qmi-errors.h#L289-L295)。没有有效列表，网络条数未知 |
+| 22.816 至 22.975 | 仍为 `searching`。信号查询报 74，强度查询无有效读数 |
+
+27 个请求全部有匹配回复，[程序回放](../tests/test_alioth_cellular_radio_power_probe.py)用合成应答复现了全部决定。搜网错误回复与开启成功回复相隔 7.441 秒。请求沿用 [qmicli 的空参数格式](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/qmicli/qmicli-nas.c#L5038-L5056)，没有指定制式或运营商。错误 70 本身不能确定原因。
+
+第七、八轮的原厂文件、临时对象和流控最终计数完全一致，两次均有一个临时会话过期。这个现象未阻止第八轮上线。两轮改变了采样时间和模式请求，无法把效果归因于单一因素。
+
 ## 前五轮为何更改文件服务公告
 
 [同板实现](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/tqftpserv-sdx55/tqftpserv.c#L958-L966)按版本 1、实例 3 公布服务 4096。[libqrtr](https://github.com/linux-msm/qrtr/blob/master/lib/qrtr.c#L97-L111)将两者组合为 `(instance << 8) | version`，得到 `0x301`。[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/blob/4c52c8bc8f8bd23a0e31dcd944a15f838777c3e2/tqftpserv-sdx55/tqftpserv.c#L977-L983)使用版本 3、实例 0，[小米 Psyche](https://github.com/C4i-0825/psyche-hmos/blob/1b1540573278b62d9cedaa7a54ad96554d33c4a9/tools/psyche_tqftpserv.c#L33-L38)也使用完整字段值 `0x003`。第三轮只公布后一种取值。
@@ -117,7 +136,7 @@
 
 - 独立的 [IPCR 客户端](../cellular/radio/alioth_ipcr.c)只绑定设备树和板型匹配的试验通道 20/21。没有加入系统 QRTR、创建移动数据通道或启动 ModemManager。文件服务的只读限制不代表整个试验只有读操作，从第二版起另有受条件约束的无线电请求。
 - 本机 EFS 与 DDR 副本限于手机上的受限内存，未传回电脑、未解析身份或写回。原厂配置访问限于[核对过的原厂文件](../cellular/radio/PR_FILES.zh-CN.md)。公开记录只含阶段、计数、状态、供电和公共构建或文件集合摘要，不保留原始 QMI 报文。没有独立测量射频活动。
-- 每次均已恢复固件查找路径并卸载临时目录，再正常重启。分别于 07:54:40、08:19:20、08:31:19、10:04:28、10:24:51、10:49:06、11:56:17 UTC 核实日用 B 槽、power4、`boot_b` 起始 30,085,120 字节的摘要、120 Hz initramfs、PCIe2 关闭、试验目录和模块均不存在。未刷分区或切槽。没有将实验驱动安装到日用系统。
+- 每次均已恢复固件查找路径并卸载临时目录，再正常重启。分别于 07:54:40、08:19:20、08:31:19、10:04:28、10:24:51、10:49:06、11:56:17、12:19:13 UTC 核实日用 B 槽、power4、`boot_b` 起始 30,085,120 字节的摘要、120 Hz initramfs、PCIe2 关闭、试验目录和模块均不存在。未刷分区或切槽。没有将实验驱动安装到日用系统。
 
 ## 从源码复核
 
@@ -131,8 +150,9 @@ python3 -IB tests/test_alioth_cellular_radio_record.py -v
 以下步骤仅适用于已有锁定的两套 Linux 7.2.0 内核树、工具链、镜像、参考件和 ARM64 虚拟机缓存的完整工作区。每个控制模块变体分别在两份内核上构建，使用日用和重编的 MHI 核心各回放一次。虚拟机无盘、无网、没有手机直通，合成回放无法代替实机验收。
 
 ```sh
-python3 -IB scripts/verify-alioth-candidates.py x55-radio x55-radio-pr x55-radio-iid3 x55-radio-tray x55-radio-ram x55-radio-flow
+python3 -IB scripts/verify-alioth-candidates.py x55-radio x55-radio-pr x55-radio-iid3 x55-radio-tray x55-radio-ram x55-radio-flow x55-radio-power
 unshare --user --map-current-user --net -- python3 -IB cellular/radio/build_ram.py --check
 unshare --user --map-current-user --net -- python3 -IB cellular/radio/build_flow.py --check
+unshare --user --map-current-user --net -- python3 -IB cellular/radio/build_power.py --check
 unshare --user --map-current-user --net -- env ALIOTH_X55_E2E=1 python3 -IB -Werror -m unittest discover -s tests -p 'test_alioth_cellular_radio*.py' -v
 ```

@@ -48,3 +48,8 @@ f44ce36ced0152c5b9a787b8714cac251221e6e2d3ecf39c891dac87e447203c  out/alioth-x55
 6875ad9130f5aca1ba2e0427ecf26f647e85364e5304e4da5822f198013ecef2  out/alioth-x55-radio-flow-v1/alioth_sahara.ko
 92eb4e56a0f0ab71af0ddfeeb888ad55334a77d414fa2520d9c9ed1b70704ee7  out/alioth-x55-radio-flow-v1/alioth_x55_pci.ko
 a592efaaed184d2ae0d7faab818d9a644e63b1a792618ce65f987fd33df334db  out/alioth-x55-radio-flow-v1/manifest.json
+a3521b6e7817e9a4193068bc69147059ac399e39b31f0b5b9f6309e33d53209f  out/alioth-x55-radio-power-v1/SHA256SUMS
+620f2a4c7c1e68a4605228f32c26c3026e549c2877f348ebfba8f33b47021c52  out/alioth-x55-radio-power-v1/alioth_ipcr.ko
+6875ad9130f5aca1ba2e0427ecf26f647e85364e5304e4da5822f198013ecef2  out/alioth-x55-radio-power-v1/alioth_sahara.ko
+92eb4e56a0f0ab71af0ddfeeb888ad55334a77d414fa2520d9c9ed1b70704ee7  out/alioth-x55-radio-power-v1/alioth_x55_pci.ko
+b8c49a2480f866cfcd3c920b0aaffca0636bff78ec2a27aec3bd2103294807e7  out/alioth-x55-radio-power-v1/manifest.json

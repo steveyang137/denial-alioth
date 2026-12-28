@@ -18,13 +18,16 @@ LIBRARIES = {
     "radio-settle": ("bundle_tray.py", "settled_library"),
     "radio-ram": ("bundle_ram.py", "ram_library"),
     "radio-flow": ("bundle_flow.py", "flow_library"),
+    "radio-power": ("bundle_power.py", "power_library"),
 }
 TRAY_RUNS = {"radio-tray", "radio-settle"}
+POWER_RUNS = {"radio-power"}
 RECORDS = {
     name: json.loads((FIXTURES / f"k40-x55-{name}.json").read_text())
     for name in LIBRARIES
 }
 QUERIED = {name: r for name, r in RECORDS.items() if name != "radio-ram"}
+BEFORE_POWER = {name: r for name, r in QUERIED.items() if name not in POWER_RUNS}
 
 
 def phases(record, phase):
@@ -69,7 +72,9 @@ class RadioRecords(unittest.TestCase):
             sequence = set(expected) | {"stop", "ram_clear"}
             if name == "radio-ram":
                 expected = expected[:6] + ["ram_clear", "stop", "return", "daily"]
-            if name == "radio-flow":
+            if name in POWER_RUNS:
+                expected.remove("skipped")
+            if name in POWER_RUNS or name == "radio-flow":
                 expected.insert(expected.index("clean"), "ram_clear")
             if "ram_clear" in expected:
                 self.assertEqual([r["buffers_zero"] for r in phases(record, "ram_clear")], [True])
@@ -98,7 +103,8 @@ class RadioRecords(unittest.TestCase):
             ready = next(r for r in services if r["services"] == 7 and r["target"] == 1)
             timings = {"radio": (34633, 61), "radio-pr": (34597, 61),
                        "radio-iid3": (3650, 61), "radio-tray": (3578, 52),
-                       "radio-settle": (3607, 52), "radio-flow": (4043, 61)}
+                       "radio-settle": (3607, 52), "radio-flow": (4043, 61),
+                       "radio-power": (4028, 59)}
             self.assertEqual((ready["ms"], ready["announcements"]), timings[name])
             self.assertEqual((ready["sent"], ready["hello"]), (0, 2))
             first = phases(record, "card")[0]["ms"]
@@ -106,10 +112,10 @@ class RadioRecords(unittest.TestCase):
             self.assertGreaterEqual(first - ready["ms"], 1000)
             # With raw IID 3, the services appeared before the stability timer expired.
             self.assertEqual(mission["ms"] > ready["ms"],
-                             name in TRAY_RUNS | {"radio-iid3", "radio-flow"})
+                             name in TRAY_RUNS | POWER_RUNS | {"radio-iid3", "radio-flow"})
 
     def test_transactions_have_replies_even_when_information_is_unavailable(self):
-        for name, record in QUERIED.items():
+        for name, record in BEFORE_POWER.items():
             queries = [r for r in record["reports"] if "txn" in r]
             expected = {"card": 5, "mode": 5, "serving": 2, "signal": 2, "strength": 2}
             if name != "radio":
@@ -151,6 +157,9 @@ class RadioRecords(unittest.TestCase):
             for number, q in enumerate(phases(record, "physical")):
                 state = "unknown" if name == "radio-iid3" and number == 0 else "absent"
                 self.assertEqual((q["reported"], q["card0"], q["card1"]), (2, state, state))
+            if name in POWER_RUNS:
+                self.assertFalse(phases(record, "skipped"))
+                continue
             skipped, = phases(record, "skipped")
             attempt = name in TRAY_RUNS
             self.assertEqual((skipped["kind"], skipped["reason"]),
@@ -297,6 +306,61 @@ class RadioRecords(unittest.TestCase):
                          ["signal", "strength", "serving", "signal", "strength"])
         self.assertEqual([r["phase"] for r in record["reports"][-6:]],
                          ["finished", "pr_final", "ram_clear", "clean", "return", "daily"])
+
+    def test_power_each_action_follows_two_new_observations_and_registration(self):
+        for name in POWER_RUNS:
+            r = RECORDS[name]
+            queries = [row for row in r["reports"] if "txn" in row]
+            self.assertEqual([q["txn"] for q in queries], list(range(1, 28)))
+            for offset, action, mode in ((0, "lower", "shutting_down"),
+                                         (8, "enable", "low_power"),
+                                         (16, "scan", "online")):
+                group = queries[offset:offset + 8]
+                self.assertEqual([q["phase"] for q in group],
+                                 ["card", "physical", "mode"] * 2 + ["serving", action])
+                self.assertTrue(all(q["result"] == "ok" for q in group[:-1]))
+                self.assertIn(group[6]["registration"], ("not_registered", "searching"))
+                for k in (0, 3):
+                    self.assertTrue(group[k]["compatible"])
+                    self.assertEqual(group[k + 2]["mode"], mode)
+                    self.assertFalse(group[k + 2].get("hardware_restricted"))
+                    self.assertFalse(group[k + 2].get("reason_bits_set"))
+                if action != "scan":
+                    self.assertEqual(group[7]["result"], "ok")
+            self.assertEqual([q["phase"] for q in queries[-3:]], ["serving", "signal", "strength"])
+            end, = phases(r, "finished")
+            self.assertTrue(all(end[k] for k in ("lower_sent", "enable_sent", "scan_sent", "empty_confirmed")))
+            for row in (end, phases(r, "ipcr")[-1]):
+                self.assertEqual((row["sent"], row["answers"]), (27, 27))
+
+    def test_power_mode_is_online_but_the_scan_returned_no_list(self):
+        r = RECORDS["radio-power"]
+        self.assertEqual(next(q["ms"] for q in phases(r, "transfer") if q["amss"]), 2491)
+        self.assertEqual([q["ms"] for q in phases(r, "mode")],
+                         [7043, 9093, 11166, 14266, 16453, 21560])
+        self.assertEqual([q["registration"] for q in phases(r, "serving")],
+                         ["searching", "not_registered", "searching", "searching"])
+        self.assertEqual([phases(r, p)[0]["ms"] for p in ("lower", "enable", "scan")],
+                         [9112, 14353, 21794])
+        scan, = phases(r, "scan")
+        self.assertEqual((scan["txn"], scan["result"], scan["error"]), (24, "qmi_error", 70))
+        self.assertFalse({"count", "scan_status", "radios"} & scan.keys())
+        self.assertEqual(phases(r, "signal")[0]["error"], 74)
+        self.assertEqual(phases(r, "strength")[0]["readings"], 0)
+        self.assertFalse(phases(r, "finished")[0]["received_power"])
+        self.assertTrue(all(s["radios"] == "unreported" for s in phases(r, "serving")))
+
+    def test_power_and_flow_have_identical_final_file_counts(self):
+        flow, power = RECORDS["radio-flow"], RECORDS["radio-power"]
+        for key in ("ram_image_sha256", "oem_set_sha256", "pr_set_sha256"):
+            self.assertEqual(flow[key], power[key])
+        self.assertEqual([key for key, sha in flow["modules_sha256"].items()
+                          if sha != power["modules_sha256"][key]], ["alioth_ipcr.ko"])
+
+        def counts(r):
+            row, = phases(r, "pr_final")
+            return {k: v for k, v in row.items() if k not in ("utc", "ms")}
+        self.assertEqual(counts(power), counts(flow))
 
     def test_verifying_files_does_not_mean_delivering_them(self):
         record = RECORDS["radio-pr"]
