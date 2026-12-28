@@ -23,7 +23,7 @@
 python3 -IB scripts/test-alioth-x55-source.py
 ```
 
-该入口在干净目录中通过了 **175 项测试**。加 `-v` 查看各项结果。仅核对四次无卡记录可运行 `python3 -IB tests/test_alioth_cellular_radio_record.py -v`。它会对照试验程序和模块摘要、事务数量、空槽判据、文件请求计数和重启后的检查结果。
+该入口在干净目录中通过了 **177 项测试**。加 `-v` 查看各项结果。仅核对四次无卡记录可运行 `python3 -IB tests/test_alioth_cellular_radio_record.py -v`。它会对照试验程序和模块摘要、事务数量、空槽判据、文件请求计数和重启后的检查结果。
 
 ## 阅读源码
 

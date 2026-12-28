@@ -93,6 +93,12 @@ unshare --user --map-current-user --net -- env ALIOTH_X55_E2E=1 \
     python3 -IB -m unittest discover -s tests -p 'test_alioth_cellular_start*.py' -v
 ```
 
+## 长时间搜网时的同步检查
+
+[SDX55M 上游提案](https://kernelthread.org/series/20261210-work-sdx55m-rfc-b4-a318fc2cde1f)记录了另一款设备在 AMSS 运行一段时间后发起 EFS 同步。K40 目前的短时观测没有覆盖完整的 300 秒搜网等待。AMSS 绑定成功也不能证明已经发生过一次完整同步。
+
+[同一客户端的合成回放](../cellular/start/test-sahara.c)在不重新绑定的情况下连续模拟三轮收发，交替覆盖两种报文宽度、两个 2 MiB 合成区间和尾部恰好 16 字节时的分段。每次完成都检查下一次接收是否就绪、数据缓冲区与临时区间表是否清零、是否释放本轮唤醒请求。主机与 ARM64 用户态回放均通过。测试仅使用生成的固定字节模式，不连接手机，不读写设备专属数据。
+
 ## 首次启动未验证的部分
 
 本次[启动专用控制器](../cellular/start/controller.c)只保留 SBL 2/3 和 AMSS 10/11。没有暴露 IPCR、IP_HW0，临时屏蔽了 ModemManager。一次短测无法证明 EFS 后续同步、连续启动成功率、休眠唤醒或长期功耗。后续[控制试验](X55_RADIO.zh-CN.md)只覆盖了独立 QRTR 的三项服务和无卡检查，仍需分别验证实际 SIM、网络注册、移动数据、电话、短信和 GNSS。原来的 [x55-stack-v1](../cellular/x55/README.zh-CN.md) 与 guard4 仍是各自的离线候选，未用于本次真机加载。

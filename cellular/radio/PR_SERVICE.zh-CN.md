@@ -6,7 +6,7 @@
 
 [同板的 tqftpserv-sdx55](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/tqftpserv-sdx55/tqftpserv.c#L958-L966) 发布 QRTR 服务 4096、版本 1、实例 3。按 [libqrtr 的编码](https://github.com/linux-msm/qrtr/blob/master/lib/qrtr.c#L94-L130)，公告中的实例字段为 `0x301`。内核负责隔离通道、服务公告、端口和会话令牌。Python 只接收 TFTP 载荷，操作码、块号和错误码都按大端读取。
 
-[对照试验](../../docs/X55_RADIO.zh-CN.md)中，完整字段为 `0x301` 时没有请求到达用户态。只将其改为 `0x003` 后，UIM、DMS 和 NAS 首次同时可用的时间由 34.597 秒缩短至 3.650 秒。15 次写请求全部遭拒，未收到 RRQ，也没有发送文件内容。两轮分别只测一次，无法由此确定离线原因。
+[第二至四轮无卡试验](../../docs/X55_RADIO.zh-CN.md)中，完整字段为 `0x301` 时没有请求到达用户态。第三轮只将其改为 `0x003`，UIM、DMS 和 NAS 首次同时可用的时间由 34.597 秒缩短至 3.650 秒。第四轮保留 `0x003`，在 3.578 秒发现三项服务。后两轮各拒绝 15 次写请求，未收到 RRQ，没有发送文件内容。未能据此确定离线原因。另见[固定参考件的全量读取回放](PR_FILES.zh-CN.md#配置读取回放)。
 
 ## 读取范围
 

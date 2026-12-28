@@ -196,6 +196,68 @@ static void completions(void)
     assert(!boot.error);
 }
 
+/* Only simulated completions and generated patterns. Exercise the worker's
+ * transitions between RX and TX, including the receive posted after RESET.
+ * Do not re-probe or reset the mock between successive sync cycles. */
+static void sync_completion(int dir, size_t length, int expected)
+{
+    struct mhi_result result = { .dir = dir, .bytes_xferd = length };
+    int before = scheduled, awake = wakes;
+    complete_packet(&dev, &result);
+    assert(scheduled == before + 1 && wakes == awake + (dir == DMA_FROM_DEVICE));
+    work(expected);
+    assert(!boot.error && !s.fw && !requests && !released);
+    /* The queued command prefix may remain, never the synthetic payload. */
+    for (size_t i = expected > 0 ? (size_t)expected : 0; i < sizeof(buf); ++i)
+        assert(!buf[i]);
+}
+
+static void sync_rounds(void)
+{
+    fresh();
+    assert(!sahara_probe(&dev, &sbl) && !sahara_probe(&dev, &amss));
+    int initial = relaxed;
+    for (int round = 0; round < 3; ++round) {
+        bool wide = round != 1;
+        int prefix = wide ? 24 : 16;
+        u32 stride = wide ? 64 : 52;
+        u32 remaining = round == 1 ? SYNC_CHUNK + 16 : 2U << 20;
+        receive(HELLO, 48);
+        put_unaligned_le32(2, buf + 8);
+        put_unaligned_le32(2, buf + 20);
+        sync_completion(DMA_FROM_DEVICE, 48, 48);
+        assert(s.state == SYNC && get_unaligned_le32(buf) == HELLO_RESP);
+        sync_completion(DMA_TO_DEVICE, 48, -(int)sizeof(buf));
+        begin_sync(wide, 0, stride);
+        sync_completion(DMA_FROM_DEVICE, prefix, prefix);
+        assert(s.state == TABLE && s.expected == stride);
+        sync_completion(DMA_TO_DEVICE, prefix, -(int)sizeof(buf));
+        memset(buf, 0, stride);
+        if (wide)
+            put_unaligned_le64(remaining, buf + 16);
+        else
+            put_unaligned_le32(remaining, buf + 8);
+        sync_completion(DMA_FROM_DEVICE, stride, prefix);
+        while (remaining) {
+            assert(s.state == PAYLOAD);
+            u32 amount = s.expected;
+            assert(amount && amount != 16 && amount <= SYNC_CHUNK && amount <= remaining);
+            sync_completion(DMA_TO_DEVICE, prefix, -(int)sizeof(buf));
+            memset(buf, 0x31 + round, amount);
+            remaining -= amount;
+            sync_completion(DMA_FROM_DEVICE, amount, remaining ? prefix : 8);
+        }
+        assert(s.state == WAIT_RESET && get_unaligned_le32(buf) == RESET);
+        for (size_t i = 0; i < ARRAY_SIZE(s.region); ++i)
+            assert(!s.region[i].base && !s.region[i].size);
+        sync_completion(DMA_TO_DEVICE, 8, -(int)sizeof(buf));
+        receive(RESET_RESP, 8);
+        sync_completion(DMA_FROM_DEVICE, 8, -(int)sizeof(buf));
+        assert(s.state == IDLE && relaxed == initial + round + 1);
+        assert(prepares == 2 && boot.sbl == 1 && boot.amss == 1);
+    }
+}
+
 static void complete_set(void)
 {
     fresh();
@@ -374,6 +436,7 @@ int main(void)
     assert(!guard4_vectors());
     probe_counts();
     completions();
+    sync_rounds();
     complete_set();
     abort_paths();
     invalid_read();

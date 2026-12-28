@@ -110,6 +110,32 @@ class PublicTree(unittest.TestCase):
         self.assertEqual(PR["pr_read"](reader, files, SO, UNIT - 3, 7), b"AAABBBB")
         self.assertEqual(PR["pr_read"](reader, files, SO, 1, 0), b"")
 
+    def test_service_reassembles_the_entire_verified_tree_including_empty_files(self):
+        reader, plan = self.plan()
+        files = PR["_pr_verify"](reader, plan)
+        replay = runpy.run_path(str(HERE / "pr_reference.py"))["replay_service"]
+        counts = replay(reader, files)
+        self.assertEqual((counts["stat_done"], counts["completed"], counts["rrq"]), (5, 9, 14))
+        self.assertEqual(counts["data_bytes"], sum(map(len, PAYLOADS.values())))
+        self.assertEqual(counts["active"], 0)
+
+    def test_client_rejects_repeated_prefix_in_place_of_second_segment(self):
+        reader, plan = self.plan()
+        files = PR["_pr_verify"](reader, plan)
+        module = runpy.run_path(str(HERE / "pr_reference.py"))
+        service = module["SERVICE"]["PrService"]
+        instances = []
+        def wrong_offset(reader, files, path, offset, count):
+            return PR["pr_read"](reader, files, path, 0, count)
+        def record(*args):
+            instances.append(service(*args))
+            return instances[-1]
+        with patch.dict(module["SERVICE"], PrService=record), \
+                patch.dict(service._receive.__globals__, pr_read=wrong_offset), \
+                self.assertRaises(ValueError):
+            module["replay_service"](reader, files)
+        self.assertTrue(instances[0].closed)
+
     def test_reject_trimmed_writable_and_wrong_length(self):
         with self.assertRaises(ValueError):
             self.plan(self.data[:at(20)])

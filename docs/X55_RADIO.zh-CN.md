@@ -54,7 +54,9 @@
 
 从第二轮起均在手机本地只读核对了当前槽 `image/modem_pr` 的 338 个文件，共 38,698,738 字节。[只读文件服务](../cellular/radio/PR_SERVICE.zh-CN.md)先累计读取请求 `rrq`，再判断路径与权限。拒绝计数既可能包含写请求，也可能包含越界读取。第三、四轮均为 `rrq=0`、`denied=15`，每轮可辨认出 15 次写请求，可能包含重复请求。驱动和用户态均拒绝写入。没有记录文件名、内容或对端地址，无法判断请求目标、用途或相互关系。各轮文件服务的 `pr_opened`、`data_bytes` 和 `completed` 都为 0。
 
-[魅族 18X](https://github.com/meizu-m2172-mainline/tqftpserv/commit/43ecec1b5dcf28fdf06fd5dc5c1b37686a9384a4)与[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/commit/f41dac918bf66049e2ad2340d15a475e953591ea)的 SDX55M 移植曾记录过配置文件读取失败伴随错误 52。本机已能与文件服务通信，但没有观察到任何读请求。不能据此断定离线由缺少配置、拒绝写入或空槽引起。
+[魅族 18X](https://github.com/meizu-m2172-mainline/tqftpserv/commit/43ecec1b5dcf28fdf06fd5dc5c1b37686a9384a4)与[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/commit/f41dac918bf66049e2ad2340d15a475e953591ea)的 SDX55M 移植曾记录过配置文件读取失败伴随错误 52。本机已能与文件服务通信，但没有观察到任何读请求。不能据此断定离线由缺少配置、拒绝写入或空槽引起。电脑上已用[固定参考件分段回读全部 338 个文件](../cellular/radio/PR_FILES.zh-CN.md#配置读取回放)，完成每个文件的摘要核对。
+
+[另一款使用外置 SDX55 的手机](https://github.com/darknagel/oneplus-instantnoodlep-nura-unofficial/blob/a61c8f2ad48324c0931787eedcfacf9a2da43852/modem/README.md#L8-L12)曾在无卡时上线。该设备使用自己的固件、配置和文件服务，不能据此判断 K40 能否上线，也不能复用其专属文件。K40 试验的启动文件和配置目录均来自同一台手机的同一槽。
 
 ## 运行边界和恢复
 
