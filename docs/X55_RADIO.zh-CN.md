@@ -77,6 +77,8 @@
 
 [发送循环](../cellular/radio/pr_probe.py)等待的原因可能是设备锁忙、MHI 队列忙或 QRTR 仍在等接收方确认。此轮将这些情况合并计时，不能据此断定缺失了哪条消息。[早期高通 IPC Router](https://github.com/aosp-mirror/kernel_msm/blob/78a2a6f47bffb3d6888a089e2a4ea62e14f6c135/net/ipc_router/ipc_router_core.c#L1911-L1923)会将继续发送通知的两个包头端口都设为控制端口，[本机原厂内核](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/2fdca387269615872d4ff798e8da7d33345c1338/net/qrtr/qrtr.c#L396-L424)按通知正文中的远端节点与端口查找流。第六轮驱动要求包头端口与传输直接对应。在合成回放中，双控制端口格式下第 11 个包未能入队，而直接格式可以继续。该对照不证明手机使用了哪种格式。
 
+[流控对照实现](../cellular/radio/RAM_SERVICE.zh-CN.md#第六轮后的流控对照)保留原有的传输额度和等待时限。用合成输入能复现三种等待得到相同统计的情况，驱动增加了独立的计数以区分它们。
+
 ## 前五轮为何更改文件服务公告
 
 [同板实现](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/tqftpserv-sdx55/tqftpserv.c#L958-L966)按版本 1、实例 3 公布服务 4096。[libqrtr](https://github.com/linux-msm/qrtr/blob/master/lib/qrtr.c#L97-L111)将两者组合为 `(instance << 8) | version`，得到 `0x301`。[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/blob/4c52c8bc8f8bd23a0e31dcd944a15f838777c3e2/tqftpserv-sdx55/tqftpserv.c#L977-L983)使用版本 3、实例 0，[小米 Psyche](https://github.com/C4i-0825/psyche-hmos/blob/1b1540573278b62d9cedaa7a54ad96554d33c4a9/tools/psyche_tqftpserv.c#L33-L38)也使用完整字段值 `0x003`。第三轮只公布后一种取值。
@@ -109,7 +111,8 @@ python3 -IB tests/test_alioth_cellular_radio_record.py -v
 以下步骤仅适用于已有锁定的两套 Linux 7.2.0 内核树、工具链、镜像、参考件和 ARM64 虚拟机缓存的完整工作区。每个控制模块变体分别在两份内核上构建，使用日用和重编的 MHI 核心各回放一次。虚拟机无盘、无网、没有手机直通，合成回放无法代替实机验收。
 
 ```sh
-python3 -IB scripts/verify-alioth-candidates.py x55-radio x55-radio-pr x55-radio-iid3 x55-radio-tray x55-radio-ram
+python3 -IB scripts/verify-alioth-candidates.py x55-radio x55-radio-pr x55-radio-iid3 x55-radio-tray x55-radio-ram x55-radio-flow
 unshare --user --map-current-user --net -- python3 -IB cellular/radio/build_ram.py --check
+unshare --user --map-current-user --net -- python3 -IB cellular/radio/build_flow.py --check
 unshare --user --map-current-user --net -- env ALIOTH_X55_E2E=1 python3 -IB -Werror -m unittest discover -s tests -p 'test_alioth_cellular_radio*.py' -v
 ```

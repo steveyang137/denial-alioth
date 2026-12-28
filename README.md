@@ -24,7 +24,7 @@
 python3 -IB scripts/test-alioth-x55-source.py
 ```
 
-该入口在干净目录中通过了 **206 项测试**。加 `-v` 查看各项结果。仅核对六次无卡记录可运行 `python3 -IB tests/test_alioth_cellular_radio_record.py -v`。它会对照试验程序和模块摘要、事务数量、空槽判据、文件请求计数和重启后的检查结果。
+该入口在干净目录中通过了 **212 项测试**。加 `-v` 查看各项结果。仅核对六次无卡记录可运行 `python3 -IB tests/test_alioth_cellular_radio_record.py -v`。它会对照试验程序和模块摘要、事务数量、空槽判据、文件请求计数和重启后的检查结果。
 
 ## 阅读源码
 
@@ -33,8 +33,10 @@ python3 -IB scripts/test-alioth-x55-source.py
 - [QMI 编解码](cellular/radio/QMI.zh-CN.md)、[逻辑卡与物理槽判据](cellular/radio/REASONS.zh-CN.md)、[原厂配置目录](cellular/radio/PR_FILES.zh-CN.md)及[只读文件服务](cellular/radio/PR_SERVICE.zh-CN.md)对应无卡试验。
 - [双空槽版本](cellular/radio/build_tray.py)在[服务公告修订版](cellular/radio/build_iid3.py)上保留物理槽复核，将没有应用的逻辑 `no_atr` 视为与空槽相容。[脱敏记录](tests/fixtures)保留各轮的独立结果。
 
+[流控对照](cellular/radio/RAM_SERVICE.zh-CN.md#第六轮后的流控对照)保留每 5 包请求确认和 10 包暂停的限制，增加对高通双控制端口格式的识别，分别统计 QRTR、MHI 和设备锁等待。
+
 ## 公开范围
 
-这是蜂窝适配的源码快照。完整工作区的构建和 ARM64 虚拟机命令依赖指定版本的工具链、内核树、日用镜像、系统底包和原厂参考件。仓库中[九组构建产物的摘要](metadata/alioth-candidates.sha256)用于核对已有产物。单独运行完整测试发现命令会选中依赖这些输入的项目，普通检出请使用上面的源码测试入口。
+这是蜂窝适配的源码快照。完整工作区的构建和 ARM64 虚拟机命令依赖指定版本的工具链、内核树、日用镜像、系统底包和原厂参考件。仓库中[十组构建产物的摘要](metadata/alioth-candidates.sha256)用于核对已有产物。单独运行完整测试发现命令会选中依赖这些输入的项目，普通检出请使用上面的源码测试入口。
 
 仓库不附带镜像、固件、内核模块二进制文件、设备专属数据、原始通信记录、登录信息或远程操作脚本。不要复用其他设备的 EFS、DDR 或射频校准数据。各源文件和上游补丁保留原有许可及署名。

@@ -1,0 +1,162 @@
+--- a/pr-transport.h
++++ b/pr-transport.h
+@@ -72,7 +72,13 @@
+ 	u8 payload[PR_RX + 1];
+ };
+ 
++struct pr_flow {
++	u32 direct, control, other, other_control, invalid, ambiguous;
++	u32 confirms, data, credit_waits, queue_waits, lock_waits, blocked;
++};
++
+ struct pr_router {
++	struct pr_flow flow;
+ 	struct pr_counts rrq, wrq;
+ 	struct pr_source hello, requests, owners[2];
+ 	u32 foreign;
+@@ -89,6 +95,7 @@
+ static ssize_t file_stats_show(struct device_driver *drv, char *buf)
+ {
+ 	const struct pr_counts *r = &files.rrq, *w = &files.wrq;
++	const struct pr_flow *f = &files.flow;
+ 	u32 target = 0, ports[SERVICES];
+ 	unsigned long flags;
+ 	bool ready;
+@@ -99,11 +106,15 @@
+ 	spin_lock_irqsave(&radio_lock, flags);
+ 	ready = ipcr_choose(&radio_state, &target, ports) == 1;
+ 	len = sysfs_emit(buf,
+-		"%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
++		"%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n"
++		"%u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+ 		r->arrived, r->queued, r->delivered, r->stale, r->mcfg, r->check,
+ 		w->arrived, w->queued, w->delivered, w->stale, w->mcfg, w->check,
+ 		files.foreign, pr_relation(&files.hello, ready, target),
+-		pr_relation(&files.requests, ready, target));
++		pr_relation(&files.requests, ready, target),
++		f->direct, f->control, f->other, f->other_control, f->invalid,
++		f->ambiguous, f->confirms, files.packets, f->data, f->credit_waits,
++		f->queue_waits, f->lock_waits, f->blocked);
+ 	spin_unlock_irqrestore(&radio_lock, flags);
+ 	return len;
+ }
+@@ -140,24 +151,55 @@
+ 	return transmit(mdev, wire, len);
+ }
+ 
++/* Modern peer-to-peer replies name both transfer ports in the header.
++ * A Qualcomm router may address its control peer instead. In that case
++ * require exactly one outstanding confirmation on this link, keyed by
++ * the original destination node and port in the control payload.
++ * See kernel_msm 78a2a6f47bff, ipc_router_core.c:1911 and 3246.
++ */
+ static bool pr_resume(const struct ipcr_frame *p)
+ {
++	struct pr_peer *waiting = NULL;
++	bool control;
+ 	u32 i;
+ 
+-	if (p->kind != QRTR_TYPE_RESUME_TX || p->size < 20 ||
+-	    get_unaligned_le32(p->body) != QRTR_TYPE_RESUME_TX)
++	if (p->kind != QRTR_TYPE_RESUME_TX)
+ 		return false;
++	if (p->size < 20 || get_unaligned_le32(p->body) != QRTR_TYPE_RESUME_TX) {
++		files.flow.invalid++;
++		return false;
++	}
++	control = p->port == QRTR_PORT_CTRL && p->dest == QRTR_PORT_CTRL;
+ 	for (i = 0; i < PR_MAX; i++) {
+ 		struct pr_peer *peer = &files.peers[i];
+ 
+-		if (peer->local && p->to == HOST_NODE && p->dest == peer->local &&
+-		    p->node == peer->node && p->port == peer->port &&
+-		    peer->node == get_unaligned_le32(p->body + 4) &&
+-		    peer->port == get_unaligned_le32(p->body + 8)) {
++		if (!peer->local || p->to != HOST_NODE || p->node != peer->node ||
++		    peer->node != get_unaligned_le32(p->body + 4) ||
++		    peer->port != get_unaligned_le32(p->body + 8))
++			continue;
++		if (p->dest == peer->local && p->port == peer->port) {
++			files.flow.direct++;
+ 			peer->unconfirmed = 0;
+ 			return true;
+ 		}
+-	}
++		if (control && peer->unconfirmed >= 5) {
++			if (waiting) {
++				files.flow.ambiguous++;
++				return false;
++			}
++			waiting = peer;
++		}
++	}
++	if (waiting) {
++		files.flow.control++;
++		waiting->unconfirmed = 0;
++		return true;
++	}
++	/* Other clients, including QMI, keep their own flow control. */
++	if (control)
++		files.flow.other_control++;
++	else
++		files.flow.other++;
+ 	return false;
+ }
+ 
+@@ -358,8 +400,11 @@
+ 		return -EPERM;
+ 	if (files.packets >= 100000 || files.total + size > 128U * 1024 * 1024)
+ 		return -EDQUOT;
+-	if (peer->unconfirmed >= 10)
++	if (peer->unconfirmed >= 10) {
++		files.flow.credit_waits++;
++		files.flow.blocked = 1;
+ 		return -EAGAIN;
++	}
+ 	/* Allocate one DMA buffer, including zero padding. ipcr_packet()
+ 	 * initializes TX_MAX bytes even for short protocol responses.
+ 	 */
+@@ -372,11 +417,19 @@
+ 	memcpy(wire + 32, files.block, size);
+ 	rc = mhi_queue_buf(mdev, DMA_TO_DEVICE, wire, bytes, MHI_EOT);
+ 	if (rc) {
++		if (rc == -EAGAIN || rc == -EBUSY) {
++			files.flow.queue_waits++;
++			files.flow.blocked = 2;
++		}
+ 		kfree_sensitive(wire);
+ 		return rc;
+ 	}
+ 	if (op == 5)
+ 		peer->advanced = true;
++	if (peer->unconfirmed == 4)
++		files.flow.confirms++;
++	if (op == 3)
++		files.flow.data++;
+ 	peer->unconfirmed++;
+ 	files.packets++;
+ 	files.total += size;
+@@ -412,6 +465,12 @@
+ 		goto done;
+ 	}
+ 	if (!device_trylock(dev)) {
++		spin_lock_irqsave(&radio_lock, flags);
++		if (live && handset == mdev) {
++			files.flow.lock_waits++;
++			files.flow.blocked = 3;
++		}
++		spin_unlock_irqrestore(&radio_lock, flags);
+ 		rc = -EBUSY;
+ 		goto put;
+ 	}
+@@ -420,7 +479,9 @@
+ 		rc = -ENODEV;
+ 	} else {
+ 		rc = pr_submit(mdev, q, n / 2);
+-		if (rc && rc != -EAGAIN)
++		if (!rc)
++			files.flow.blocked = 0;
++		else if (rc != -EAGAIN)
+ 			stop_link(rc);
+ 	}
+ 	spin_unlock_irqrestore(&radio_lock, flags);

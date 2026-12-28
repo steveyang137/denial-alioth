@@ -80,14 +80,14 @@ _pr.BASE["guest_init"] = ram_guest_init
 plan = _pr.plan
 
 
-def build(kernel):
-    files = _pr.build(kernel)
+def package(files, pins, output, *, flow=None):
+    """Attach the checked transport profile to the original PR guest results."""
     manifest = json.loads(files["manifest.json"])
     require(manifest["format"] == "alioth-x55-radio-pr-v1" and
             manifest["file_service"] == {"service": 4096, "instance": 3, "read_only": True} and
-            all(manifest["sources_sha256"].get(name) == sha for name, sha in source_pins().items()) and
+            all(manifest["sources_sha256"].get(name) == sha for name, sha in pins.items()) and
             b"file_stats\0" in files["alioth_ipcr.ko"], "unexpected RAM service profile")
-    manifest["format"] = OUTPUT.name
+    manifest["format"] = output.name
     manifest["presence_check"] = {
         "consecutive_samples": 2, "physical_absent": 2, "logical_slots": 2,
         "logical_states": ["absent", "error_no_atr"], "applications": 0,
@@ -97,24 +97,34 @@ def build(kernel):
         "ram_read_write": ["/readwrite/mcfg.tmp", "/readwrite/server_check.txt"],
         "max_bytes_per_object": 131072, "locked_memory": True, "persistent": False,
     }
+    if flow is not None:
+        manifest["flow_control"] = flow
     files["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     del files["SHA256SUMS"]
     files["SHA256SUMS"] = STACK["sums"](files)
     return files
 
 
-def main():
-    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def build(kernel):
+    return package(_pr.build(kernel), source_pins(), OUTPUT)
+
+
+def run_pair(builder, output, description):
+    cli = argparse.ArgumentParser(description=description, allow_abbrev=False)
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--test", action="store_true")
     mode.add_argument("--check", action="store_true")
     args = cli.parse_args()
-    a, b = (build(kernel) for kernel in STACK["KERNELS"])
+    a, b = (builder(kernel) for kernel in STACK["KERNELS"])
     require(a == b, "independent RAM builds differ")
     if not args.test:
-        STACK["publish"](OUTPUT, a, args.check)
+        STACK["publish"](output, a, args.check)
     print("PASS two matching RAM builds, isolated IPCR and four diskless guests")
     print(a["SHA256SUMS"].decode(), end="")
+
+
+def main():
+    run_pair(build, OUTPUT, __doc__)
 
 
 if __name__ == "__main__":

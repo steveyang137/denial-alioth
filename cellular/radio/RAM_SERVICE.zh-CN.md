@@ -1,6 +1,6 @@
 # K40 的两个临时配置对象
 
-[同款 K40 的移植记录](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/docs/alioth/status.md#L51)报告了无卡上线。[其文件服务说明](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c#L2035-L2049)记录了两个先写后读的对象和后续配置请求。前五轮 K40 试验中，用户态共拒绝了 47 次写入，未记录请求路径。用另一个独立候选来验证这两个对象是否出现在本机启动过程中。
+[同款 K40 的移植记录](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/docs/alioth/status.md#L51)报告了无卡上线。[其文件服务说明](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c#L2035-L2049)记录了两个先写后读的对象和后续配置请求。前五轮 K40 试验中，用户态共拒绝了 47 次写入，未记录请求路径。第六轮使用独立的内核模块验证这两个对象是否出现在本机启动过程中。
 
 ## 哪些数据可以读写
 
@@ -22,6 +22,25 @@
 - 对两个临时对象分别统计 `ram_mcfg_*`、`ram_check_*`。`wrq` 与 `rrq` 表示用户态收到请求，`written` 表示接收完末块，`read` 表示对端确认读出末块。`ram_stat_done` 表示只查大小，`ram_aborted` 表示中止，`ram_replayed` 表示重复应答，`ram_denied` 包含其他写请求和被拒的临时对象操作。`data_bytes`、`pr_opened`、`completed` 保留原厂只读语义，不汇总临时内容的长度。
 - [组合脚本](bundle_ram.py)沿用[延时版本](bundle_tray.py)的控制逻辑。至少等 45 秒才开始两组采样。物理双空、逻辑状态相容、未注册、无限制才按需请求一次正常在线，之后重新检查。实际在线且复核通过时最多搜网一次，等待不超过 300 秒。没有注册、拨号或数据连接命令。
 
+## 第六轮后的流控对照
+
+[流控版本](build_flow.py)只替换内核中实际编译的 `pr-transport.h`。两版均在同一会话累计发到第 5 包时请求确认，达到 10 包即暂停，等待有效的 QRTR `RESUME_TX`。发送分片的 850 毫秒等待上限、文件访问范围、工作模式判据和搜网上限不变。
+
+| 来源 | 如何处理确认 |
+| --- | --- |
+| [Linux 7.2 发出通知](https://github.com/torvalds/linux/blob/v7.2/net/qrtr/af_qrtr.c#L998-L1021) | 把原 DATA 源和目的对调。已有直接格式按传输端口匹配 |
+| [高通 IPC Router 的控制消息](https://github.com/aosp-mirror/kernel_msm/blob/78a2a6f47bffb3d6888a089e2a4ea62e14f6c135/net/ipc_router/ipc_router_core.c#L1911-L1923)及[正文](https://github.com/aosp-mirror/kernel_msm/blob/78a2a6f47bffb3d6888a089e2a4ea62e14f6c135/net/ipc_router/ipc_router_core.c#L3246-L3270) | 两个包头端口都是控制端口，正文给出原接收者的节点与端口 |
+| [K40 原厂内核](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/2fdca387269615872d4ff798e8da7d33345c1338/net/qrtr/qrtr.c#L396-L424)与 [Linux 7.2 接收路径](https://github.com/torvalds/linux/blob/v7.2/net/qrtr/af_qrtr.c#L220-L237) | 按当前链路及正文中的接收者节点、端口查找流 |
+| [本次补丁](flow-transport.patch) | 在保留直接格式的基础上，识别双控制端口。要求目的为本机，源节点和正文中的节点与传输一致，正文端口匹配，至少 20 字节，命令为 7，且只有一个会话已经发出确认请求并在等待 |
+
+[分项统计](flow_probe.py)在同一次锁内快照里附加第二行。`resume_direct` 和 `resume_control` 分别统计两种已匹配的通知。`resume_other`、`resume_other_control` 包含不属于当前文件会话的消息，`resume_invalid` 表示正文长度或命令不符，`resume_ambiguous` 表示多个会话正等待同一对端的确认。`confirm_requested` 记录已入队且请求确认的包数，`tx_queued` 和 `tx_data_queued` 分别记录文件服务提交到 MHI 的包和其中的 DATA 包。后者包含两个临时对象的回读，不代表对端已确认。
+
+`qrtr_waits`、`mhi_waits`、`lock_waits` 分别记录触及 10 包上限、MHI 队列忙和设备锁忙的回调次数。`tx_blocked` 记录最后一次重试的原因，下一次成功提交即清除。所有计数均限本次运行，不记录任何路由地址或未授权的文件名。
+
+[合成测试](../../tests/test_alioth_cellular_radio_flow_replay.py)使用假时钟和虚构的文件长度。三种等待都能产生与第六轮相同的用户态包数和字节数。[回调测试](test-flow-transport.c)从 OACK 开始，以四块为一组，在 DATA10 的最后一个分片分别模拟三种等待，核对前 6000 字节保持不变，恢复后只提交一次。测试还覆盖重复通知、错节点、错端口和多条传输共用端口。
+
+完整工作区可运行 `python3 -IB cellular/radio/flow_reference.py`，用[固定公开参考件](PR_FILES.zh-CN.md#配置读取回放)复核两种流控格式。[内存中的模拟对端](test-flow-reference.c)接收真实服务生成的应答分片，检查驱动发包、确认和传输结束的队列状态。两种格式各回放 338 次大小查询和 675 次分段读取，各入队 5,539 个 DATA 包和 1,013 个 OACK，893 个确认请求均匹配。重组的 38,698,738 字节通过逐文件摘要核对。该项需要本机的原厂参考件，未计入公开源码的无固件测试数。
+
 ## 离线复核
 
-在仓库根目录执行 `python3 -IB scripts/test-alioth-x55-source.py -v`。其中[旧版交接时序对照](test-pr-handoff.c)保留旧结果。[新传输测试](test-ram-transport.c)复用四个时序，另将 Python 生成的应答送入实际 C 回调，校验队列、块号、来源和逐字节回读。完整工作区还可在隔离网络中执行 `python3 -IB cellular/radio/build_ram.py --check` 核对双内核构建和四次无盘回放。真实硬件观测单列于[无卡试验记录](../../docs/X55_RADIO.zh-CN.md)。
+在仓库根目录执行 `python3 -IB scripts/test-alioth-x55-source.py -v`。其中[旧版交接时序对照](test-pr-handoff.c)保留旧结果。[新传输测试](test-ram-transport.c)复用四个时序，另将 Python 生成的应答送入实际 C 回调，校验队列、块号、来源和逐字节回读。完整工作区还可在隔离网络中执行 `python3 -IB cellular/radio/build_ram.py --check` 核对双内核构建和四次无盘回放，流控版本将命令中的 `build_ram.py` 换成 `build_flow.py`。真实硬件观测单列于[无卡试验记录](../../docs/X55_RADIO.zh-CN.md)。
