@@ -1,6 +1,6 @@
 # Redmi K40 无卡试验记录
 
-**2026-12-28，K40 已经通过双空槽检查。首次请求开启无线电时，X55M 返回 `52 DEVICE_NOT_READY`。** 四轮无卡试验共收到 77 份匹配的 QMI 回复。所有工作模式读数都是 `offline`。未取得有效信号读数，未发出搜网请求。日用 B 槽已恢复，PCIe2 关闭。
+**2026-12-28，K40 已经通过双空槽检查。将请求开启无线电的时间从第 9.728 秒推迟到第 47.690 秒，X55M 两次均返回 `52 DEVICE_NOT_READY`。** 五轮无卡试验共收到 96 份匹配的 QMI 回复。所有工作模式读数都是 `offline`。未取得有效信号读数，未发出搜网请求。日用 B 槽已恢复，PCIe2 关闭。
 
 ## 独立的临时启动
 
@@ -12,6 +12,9 @@
 | [08:16:26](../tests/fixtures/k40-x55-radio-pr.json) | `0x301` | 2.463 秒 | 34.597 秒 | 21/21 | 读取 0 次，拒绝 0 次 |
 | [08:28:54](../tests/fixtures/k40-x55-radio-iid3.json) | `0x003` | 2.520 秒 | 3.650 秒 | 21/21 | 读取 0 次，拒绝 15 次写请求 |
 | [10:02:02](../tests/fixtures/k40-x55-radio-tray.json) | `0x003`，复核空托盘 | 2.510 秒 | 3.578 秒 | 19/19 | 读取 0 次，拒绝 15 次写请求 |
+| [10:21:54](../tests/fixtures/k40-x55-radio-settle.json) | `0x003`，延时采样 | 2.496 秒 | 3.607 秒 | 19/19 | 读取 0 次，拒绝 17 次写请求 |
+
+表里的文件请求按用户态收到的操作统计，可能包含重发。
 
 首次只查逻辑卡状态。从第二次起增加物理卡槽查询、离线原因解码和只读文件服务。第三次相对第二次只更改了文件服务公告中的 32 位实例字段，仍使用同样的 PCI 和 Sahara 模块。[手机端程序](../cellular/radio/bundle_iid3.py)只替换了控制模块的预期摘要。[构建脚本](../cellular/radio/build_iid3.py)先核对前版实际编译的四份控制模块源码，再改变 `pr-transport.h` 中的一行。52 字节公告只有偏移 40、41 的字节发生变化。[回放](../tests/test_alioth_cellular_radio_iid3.py)逐字段对照公告，覆盖收到请求、拒绝写入和流控。
 
@@ -46,15 +49,30 @@
 
 [另一份 K40 移植记录](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/README.md#L49-L53)在已能读 SIM 时也遇到同一错误 `0x34`（十进制 52）。本机未插卡，无法确定是否存在共同原因。第 12.560 秒才观察到第 15 次写请求被拒的计数，晚于在线请求的回复。日志按间隔汇总，计数时间不能充当最后一条请求的精确时间，也无法判定配置加载是否结束。
 
-[延时对照](../cellular/radio/bundle_tray.py)只将首次采样最早时间移至第 45 秒，跨过前两轮 34.6 秒左右才发现控制服务的时间点。等待期间继续检查 USB、温度、基带和文件服务，之后重新取得空槽和模式证据。45 秒是用来检验是否请求过早的取样点，没有厂商就绪保证。
+## 第五轮延时对照
+
+与第四轮使用相同镜像、三份模块和原厂文件集合。[延时对照](../cellular/radio/bundle_tray.py)只将首次采样最早时间移至第 45 秒，跨过前两轮 34.6 秒左右才发现控制服务的时间点。等待期间继续检查 USB、温度、基带和文件服务，之后重新取得空槽和模式证据。45 秒是用来检验是否请求过早的取样点，没有厂商就绪保证。
+
+| 从加载开始计时 | 观测 |
+| --- | --- |
+| 45.106 至 45.262 秒、47.368 至 47.521 秒 | 两组均为逻辑双 `no_atr`、无应用、物理双空、模式 `offline` |
+| 47.608 秒、47.690 秒 | NAS 未注册。唯一一次请求在线仍收到错误 52 |
+| 49.943 秒、55.217 秒 | 复核两次仍为双空且离线，未发起搜网 |
+| 55.303 至 56.629 秒 | 两次信号查询报 74，两次强度查询无有效读数，仍未注册 |
+
+[对照测试](../tests/test_alioth_cellular_radio_record.py)逐项核对了两轮的 19 份事务结果及最终决定。忽略时间和电池状态后均相同。将请求推迟 37.962 秒未使基带就绪。文件服务在第 45.068 秒和第 55.156 秒观察到累计拒绝数升至 16 和 17。第 45 秒时不能认定基带已完成所有初始化。
 
 ## 为什么更改文件服务公告
 
 [同板实现](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/tqftpserv-sdx55/tqftpserv.c#L958-L966)按版本 1、实例 3 公布服务 4096。[libqrtr](https://github.com/linux-msm/qrtr/blob/master/lib/qrtr.c#L97-L111)将两者组合为 `(instance << 8) | version`，得到 `0x301`。[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/blob/4c52c8bc8f8bd23a0e31dcd944a15f838777c3e2/tqftpserv-sdx55/tqftpserv.c#L977-L983)使用版本 3、实例 0，[小米 Psyche](https://github.com/C4i-0825/psyche-hmos/blob/1b1540573278b62d9cedaa7a54ad96554d33c4a9/tools/psyche_tqftpserv.c#L33-L38)也使用完整字段值 `0x003`。第三轮只公布后一种取值。
 
-从第二轮起均在手机本地只读核对了当前槽 `image/modem_pr` 的 338 个文件，共 38,698,738 字节。[只读文件服务](../cellular/radio/PR_SERVICE.zh-CN.md)先累计读取请求 `rrq`，再判断路径与权限。拒绝计数既可能包含写请求，也可能包含越界读取。第三、四轮均为 `rrq=0`、`denied=15`，每轮可辨认出 15 次写请求，可能包含重复请求。驱动和用户态均拒绝写入。没有记录文件名、内容或对端地址，无法判断请求目标、用途或相互关系。各轮文件服务的 `pr_opened`、`data_bytes` 和 `completed` 都为 0。
+从第二轮起均在手机本地只读核对了当前槽 `image/modem_pr` 的 338 个文件，共 38,698,738 字节。[只读文件服务](../cellular/radio/PR_SERVICE.zh-CN.md)先累计读取请求 `rrq`，再判断路径与权限。拒绝计数既可能包含写请求，也可能包含越界读取。第三至五轮的 `rrq` 均为 0，`denied` 分别为 15、15、17，可辨认出合计 47 次写请求。驱动和用户态均拒绝写入。没有记录文件名、内容或对端地址，无法判断请求目标、用途或相互关系。各轮文件服务的 `pr_opened`、`data_bytes` 和 `completed` 都为 0。
 
-[魅族 18X](https://github.com/meizu-m2172-mainline/tqftpserv/commit/43ecec1b5dcf28fdf06fd5dc5c1b37686a9384a4)与[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/commit/f41dac918bf66049e2ad2340d15a475e953591ea)的 SDX55M 移植曾记录过配置文件读取失败伴随错误 52。本机已能与文件服务通信，但没有观察到任何读请求。不能据此断定离线由缺少配置、拒绝写入或空槽引起。电脑上已用[固定参考件分段回读全部 338 个文件](../cellular/radio/PR_FILES.zh-CN.md#配置读取回放)，完成每个文件的摘要核对。
+[魅族 18X](https://github.com/meizu-m2172-mainline/tqftpserv/commit/43ecec1b5dcf28fdf06fd5dc5c1b37686a9384a4)与[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/commit/f41dac918bf66049e2ad2340d15a475e953591ea)的 SDX55M 移植曾记录过配置文件读取失败伴随错误 52。本机已能与文件服务通信，但用户态没有观察到任何读请求。不能据此断定离线由缺少配置、拒绝写入或空槽引起。电脑上已用[固定参考件分段回读全部 338 个文件](../cellular/radio/PR_FILES.zh-CN.md#配置读取回放)，完成每个文件的摘要核对。
+
+[同款 K40 的移植记录](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/docs/alioth/status.md#L51)报告了无卡在线。[该机型的驱动说明](https://github.com/xiongnemo/hakios-alioth/blob/9bba4d7de9c6ad280324e53bcbc0d3d8bab4271d/devices/redmi-k40/overlays/xnu/files/bsd/dev/alioth_mdm.c#L2035-L2049)另有两项线索。基带会写入、读回 `/readwrite/mcfg.tmp` 与 `/readwrite/server_check.txt`，也会请求 `modem_pr` 下的配置。对方的系统和服务实现不同，不能据此认定本机的写请求也针对这两个对象，或读回它们就能上线。
+
+[本机试验驱动](../cellular/radio/pr-transport.h)先入队，再按当前会话令牌交付。合成回放中，拒写答复已发送、旧令牌尚未释放时，同一来源端口新发起的读请求可能随旧令牌失效。换端口或等释放后再请求均成功交付。既有日志不区分这些阶段，无法确认真机是否遇到了这个时序。
 
 [另一款使用外置 SDX55 的手机](https://github.com/darknagel/oneplus-instantnoodlep-nura-unofficial/blob/a61c8f2ad48324c0931787eedcfacf9a2da43852/modem/README.md#L8-L12)曾在无卡时上线。该设备使用自己的固件、配置和文件服务，不能据此判断 K40 能否上线，也不能复用其专属文件。K40 试验的启动文件和配置目录均来自同一台手机的同一槽。
 
@@ -62,7 +80,7 @@
 
 - 独立的 [IPCR 客户端](../cellular/radio/alioth_ipcr.c)只绑定设备树和板型匹配的试验通道 20/21。没有加入系统 QRTR、创建移动数据通道或启动 ModemManager。文件服务的只读限制不代表整个试验只有读操作，从第二版起另有受条件约束的无线电请求。
 - 本机 EFS 与 DDR 副本限于手机上的受限内存，未传回电脑、未解析身份或写回。文件服务仅可读取[核对过的原厂文件](../cellular/radio/PR_FILES.zh-CN.md)。公开记录只含阶段、计数、状态、供电和公共构建或文件集合摘要，不保留原始 QMI 报文。没有独立测量射频活动。
-- 每次均已恢复固件查找路径并卸载临时目录，再正常重启。分别于 07:54:40、08:19:20、08:31:19、10:04:28 UTC 核实日用 B 槽、power4、`boot_b` 起始 30,085,120 字节的摘要、120 Hz initramfs、PCIe2 关闭、试验目录和模块均不存在。未刷分区或切槽。没有将实验驱动安装到日用系统。
+- 每次均已恢复固件查找路径并卸载临时目录，再正常重启。分别于 07:54:40、08:19:20、08:31:19、10:04:28、10:24:51 UTC 核实日用 B 槽、power4、`boot_b` 起始 30,085,120 字节的摘要、120 Hz initramfs、PCIe2 关闭、试验目录和模块均不存在。未刷分区或切槽。没有将实验驱动安装到日用系统。
 
 ## 从源码复核
 
