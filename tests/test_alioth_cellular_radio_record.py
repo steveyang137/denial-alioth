@@ -17,6 +17,7 @@ LIBRARIES = {
     "radio-tray": ("bundle_tray.py", "tray_library"),
     "radio-settle": ("bundle_tray.py", "settled_library"),
     "radio-ram": ("bundle_ram.py", "ram_library"),
+    "radio-flow": ("bundle_flow.py", "flow_library"),
 }
 TRAY_RUNS = {"radio-tray", "radio-settle"}
 RECORDS = {
@@ -68,6 +69,10 @@ class RadioRecords(unittest.TestCase):
             sequence = set(expected) | {"stop", "ram_clear"}
             if name == "radio-ram":
                 expected = expected[:6] + ["ram_clear", "stop", "return", "daily"]
+            if name == "radio-flow":
+                expected.insert(expected.index("clean"), "ram_clear")
+            if "ram_clear" in expected:
+                self.assertEqual([r["buffers_zero"] for r in phases(record, "ram_clear")], [True])
             self.assertEqual([r["phase"] for r in rows if r["phase"] in sequence], expected)
             self.assertTrue(rows[0]["recovery"] and rows[0]["OEM_verified"])
             sealed, = phases(record, "sealed")
@@ -93,14 +98,15 @@ class RadioRecords(unittest.TestCase):
             ready = next(r for r in services if r["services"] == 7 and r["target"] == 1)
             timings = {"radio": (34633, 61), "radio-pr": (34597, 61),
                        "radio-iid3": (3650, 61), "radio-tray": (3578, 52),
-                       "radio-settle": (3607, 52)}
+                       "radio-settle": (3607, 52), "radio-flow": (4043, 61)}
             self.assertEqual((ready["ms"], ready["announcements"]), timings[name])
             self.assertEqual((ready["sent"], ready["hello"]), (0, 2))
             first = phases(record, "card")[0]["ms"]
             self.assertLess(mission["ms"], first)
             self.assertGreaterEqual(first - ready["ms"], 1000)
             # With raw IID 3, the services appeared before the stability timer expired.
-            self.assertEqual(mission["ms"] > ready["ms"], name in TRAY_RUNS | {"radio-iid3"})
+            self.assertEqual(mission["ms"] > ready["ms"],
+                             name in TRAY_RUNS | {"radio-iid3", "radio-flow"})
 
     def test_transactions_have_replies_even_when_information_is_unavailable(self):
         for name, record in QUERIED.items():
@@ -122,12 +128,14 @@ class RadioRecords(unittest.TestCase):
                     self.assertEqual((q["result"], q["error"]), ("qmi_error", 52))
                 else:
                     self.assertEqual(q["result"], "ok")
+            flow = name == "radio-flow"
             for q in phases(record, "mode"):
-                self.assertEqual(q["mode"], "offline")
+                self.assertEqual(q["mode"], "shutting_down" if flow else "offline")
                 self.assertFalse({"hardware_restricted", "offline_reason", "reason_bits_set"} & q.keys())
             for q in phases(record, "serving"):
-                missing = "unreported" if name in TRAY_RUNS else "none"
-                self.assertEqual((q["registration"], q["radios"]), ("not_registered", missing))
+                missing = "unreported" if flow or name in TRAY_RUNS else "none"
+                self.assertEqual(q["registration"], "searching" if flow else "not_registered")
+                self.assertEqual(q["radios"], missing)
             for q in phases(record, "strength"):
                 self.assertEqual(q["readings"], 0)
             self.assertFalse(end["received_power"])
@@ -229,6 +237,66 @@ class RadioRecords(unittest.TestCase):
         self.assertEqual((final["file_source"], final["hello_source"]), ("unknown", "unknown"))
         self.assertTrue(all(type(v) is int for k, v in final.items()
                             if k not in ("phase", "utc", "file_source", "hello_source")))
+
+    def test_flow_control_confirmations_and_stock_reads(self):
+        record = RECORDS["radio-flow"]
+        previous = RECORDS["radio-ram"]
+        for key in ("oem_set_sha256", "pr_set_sha256", "ram_image_sha256"):
+            self.assertEqual(record[key], previous[key])
+        self.assertEqual([m for m, sha in record["modules_sha256"].items()
+                          if sha != previous["modules_sha256"][m]], ["alioth_ipcr.ko"])
+        self.assertEqual(next(s["ms"] for s in phases(record, "transfer") if s["amss"]), 2508)
+        early = phases(record, "pr")[1]
+        self.assertEqual((early["ms"], early["pr_opened"], early["completed"],
+                          early["stat_done"], early["resume_control"]), (4019, 7, 6, 1, 6))
+        last, = phases(record, "pr_final")
+        for r in phases(record, "pr") + [last]:
+            self.assertEqual(r["confirm_requested"], r["resume_control"])
+            self.assertEqual(r["tx_blocked"], "none")
+            for k in ("resume_direct", "resume_ambiguous", "resume_invalid", "resume_other",
+                      "qrtr_waits", "mhi_waits", "lock_waits", "foreign"):
+                self.assertEqual(r[k], 0, k)
+        self.assertEqual((last["confirm_requested"], last["resume_other_control"]), (6, 4))
+        self.assertEqual((last["tx_queued"], last["tx_data_queued"]), (74, 54))
+        self.assertEqual((last["data_packets"], last["data_bytes"]), (54, 366010))
+        self.assertEqual((last["rrq"], last["pr_opened"], last["completed"], last["stat_done"]),
+                         (11, 11, 8, 3))
+        self.assertEqual((last["file_source"], last["hello_source"]), ("same", "other"))
+
+    def test_flow_volatile_stat_is_not_a_completed_read(self):
+        record = RECORDS["radio-flow"]
+        last, = phases(record, "pr_final")
+        for op, total in (("rrq", 15), ("wrq", 3)):
+            for key in ("in", "queued", "delivered"):
+                self.assertEqual(last[op + "_" + key], total)
+            self.assertEqual((last[op + "_pending"], last[op + "_stale"]), (0, 0))
+            for name in ("mcfg", "check"):
+                self.assertEqual(last[op + "_" + name], last["ram_" + name + "_" + op])
+        self.assertEqual((last["wrq_check"], last["ram_check_written"], last["rrq_check"]),
+                         (1, 1, 0))
+        self.assertEqual((last["wrq_mcfg"], last["ram_mcfg_written"], last["rrq_mcfg"]),
+                         (2, 1, 2))
+        self.assertEqual((last["ram_stat_done"], last["ram_mcfg_read"], last["ram_check_read"]),
+                         (1, 0, 0))
+        self.assertEqual((last["ram_denied"], last["missing"], last["denied"]), (3, 1, 2))
+        self.assertEqual([(r["ms"], r["active"], r["ram_aborted"], r["expired"])
+                          for r in phases(record, "pr") if 14000 <= r["ms"] <= 17000],
+                         [(14051, 1, 0, 0), (16070, 0, 1, 1)])
+        self.assertEqual((last["active"], last["invalid"], last["cancelled"]), (0, 0, 0))
+
+    def test_flow_searching_during_shutdown_is_not_a_scan(self):
+        record = RECORDS["radio-flow"]
+        self.assertGreaterEqual(phases(record, "card")[0]["ms"], 45000)
+        self.assertTrue(all(r["compatible"] for r in phases(record, "card")))
+        self.assertEqual([r["ms"] for r in phases(record, "mode")],
+                         [45247, 47499, 52748, 55097, 60338])
+        self.assertEqual([r["ms"] for r in phases(record, "serving")], [52828, 61609])
+        self.assertEqual([r["phase"] for r in record["reports"] if "txn" in r],
+                         ["card", "physical", "mode"] * 3 + ["serving"] +
+                         ["card", "physical", "mode"] * 2 +
+                         ["signal", "strength", "serving", "signal", "strength"])
+        self.assertEqual([r["phase"] for r in record["reports"][-6:]],
+                         ["finished", "pr_final", "ram_clear", "clean", "return", "daily"])
 
     def test_verifying_files_does_not_mean_delivering_them(self):
         record = RECORDS["radio-pr"]

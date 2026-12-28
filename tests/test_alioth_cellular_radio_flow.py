@@ -102,6 +102,23 @@ class FlowTransport(unittest.TestCase):
                 self.assertLessEqual(r.queries.count("enable"), 1)
                 self.assertEqual(r.rows("pr_final")[0]["tx_blocked"], "none")
 
+    def test_shutdown_with_nas_searching_blocks_both_actions(self):
+        # Replay the phase sequence, with no network or card identifiers.
+        tray = SIM["OLD"]
+        mode = tray["field"](1, b"\x05")
+        searching = tray["field"](1, b"\x02" + bytes(4))
+        with patch.dict(SIM["MemoryReplay"].__init__.__globals__,
+                        {"LIB": BUNDLE["flow_library"]()}):
+            r = SIM["MemoryReplay"](mode=mode, serving=searching, signal=74, strength=b"")
+            r.lib["status"] = lambda path: r.counters(path) + IDLE
+            end = r.run()
+        self.assertEqual([q["mode"] for q in r.rows("mode")], ["shutting_down"] * 5)
+        self.assertEqual([q["registration"] for q in r.rows("serving")], ["searching"] * 2)
+        self.assertTrue(all(q["card0"] == q["card1"] == "absent" for q in r.rows("physical")))
+        self.assertEqual((end["sent"], end["answers"]), (21, 21))
+        self.assertFalse(set(r.queries) & {"enable", "scan"})
+        self.assertFalse(end["empty_confirmed"] or end["received_power"])
+
     def test_atomic_stats_and_three_wait_causes(self):
         state = {}
         exec(BUNDLE["flow_library"](), state)
