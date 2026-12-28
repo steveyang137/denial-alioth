@@ -276,6 +276,23 @@ def libqmi_round_trip():
         finally:
             free(text)
 
+    # Synthesize both measurements from the ninth redacted summary. Other
+    # parameters are placeholders. No original reply payload is required.
+    for kind, tag, value, labels, expected in (
+            ("signal", 0x14, struct.pack("<bbhh", -52, 0, -78, 0),
+             (b"rssi = '-52'", b"rsrp = '-78'"), {"lte_rssi": -52, "lte_rsrp": -78}),
+            ("strength", 1, struct.pack("<bB", -52, 8),
+             (b"strength = '-52'", b"radio_interface = 'lte'"), {"lte_rssi": -52})):
+        outgoing = new(3, 1, TXN, MESSAGES[kind][1])
+        assert outgoing and data(outgoing) == request(kind, TXN)
+        incoming = respond(outgoing, 0)
+        assert incoming and add(incoming, tag, value, len(value), None)
+        translated = rendered(incoming)
+        assert all(label in translated for label in labels), translated
+        assert reply(kind, TXN, data(incoming)) == {"ok": True, "dbm": expected}
+        unref(incoming)
+        unref(outgoing)
+
     outgoing = new(3, 1, TXN, 0x20)
     assert outgoing and add(outgoing, 0x10, b"\x81\x00", 2, None)
     assert data(outgoing) == bytes.fromhex("00 34 12 20 00 05 00 10 02 00 81 00")

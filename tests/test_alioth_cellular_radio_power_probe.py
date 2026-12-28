@@ -243,11 +243,22 @@ class PowerProbe(unittest.TestCase):
             self.assertEqual(r.queries[-1], kind)
 
     def test_observed_online_and_rejected_scan_with_synthetic_responses(self):
-        reports = json.loads((Path(__file__).with_name("fixtures") /
-                              "k40-x55-radio-power.json").read_text())["reports"]
         replay = PowerReplay(mode=[field(1, bytes([v])) for v in (5, 5, 1, 1, 0, 0)],
                              serving=[SEARCHING, NO_SERVICE, SEARCHING],
                              scan=70, signal=74, strength=b"")
+        self.verify_observations("power", replay)
+
+    def test_observed_lte_after_dwell_despite_rejected_scan(self):
+        # Recreate only the reported measurements. No wire frames were saved.
+        lte = field(1, bytes([2, 0, 0, 0, 1, 8]))
+        replay = PowerReplay(library=DWELL, serving=[SEARCHING, NO_SERVICE, lte, lte],
+                             scan=70, signal=field(0x14, struct.pack("<bbhh", -52, 0, -78, 0)),
+                             strength=field(1, struct.pack("<bB", -52, 8)))
+        self.verify_observations("dwell", replay)
+
+    def verify_observations(self, name, replay):
+        reports = json.loads((Path(__file__).with_name("fixtures") /
+                              f"k40-x55-radio-{name}.json").read_text())["reports"]
         self.verify(replay, *ACTIONS)
 
         def decisions(rows):

@@ -20,7 +20,7 @@
 
 ## 无卡搜网结果的解释
 
-从 [radio-tray](tray_probe.py) 起，先后各读一次信号和强度，在此期间按条件尝试一次标准 [NAS Network Scan](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L628-L694)。`count` 是返回的网络条目数，同一运营商可能出现多次。`radios` 仅列出已识别的制式。缺失或没有识别出的制式记作 `unreported`。缺少条目数组或条目数为零却有非空制式数组时，记作 `inconsistent`，计数留空。超时、失败、超过驱动单条回复 2047 字节上限等情况都不表示零覆盖。普通阻塞式搜网不能保证发现 5G，参见 [ModemManager 的说明](https://github.com/linux-mobile-broadband/ModemManager/blob/main/src/mm-shared-qmi.c#L4801-L4815)。
+[radio-tray](tray_probe.py) 在信号读取之间按条件尝试一次标准 [NAS Network Scan](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L628-L694)。`count` 是返回的网络条目数，同一运营商可能出现多次。`radios` 仅列出已识别的制式。缺失或没有识别出的制式记作 `unreported`。缺少条目数组或条目数为零却有非空制式数组时，记作 `inconsistent`，计数留空。超时、失败、超过驱动单条回复 2047 字节上限等情况都不表示零覆盖。普通阻塞式搜网不能保证发现 5G，参见 [ModemManager 的说明](https://github.com/linux-mobile-broadband/ModemManager/blob/main/src/mm-shared-qmi.c#L4801-L4815)。
 
 功率只取独立测量消息报告的有效 dBm 字段。`readings=0` 表示没有可用读数。新版对 `0x004f` 的 TD-SCDMA 单字节字段 `0x15` 按 [qmicli 的 RSCP 解释](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/qmicli/qmicli-nas.c#L518-L585)，不再记作 RSSI。旧版本源码和摘要保留以便复查。
 
@@ -47,11 +47,11 @@
 
 [延时版本](bundle_power.py)校验第八轮手机程序的摘要后，只将最后一轮第一次采样前的等待从 2 秒延长到 62 秒。等待前清空旧的空槽计数和未注册判断。期间继续处理文件请求，检查 USB 供电、电池温度、AMSS 和控制服务。结束后重新采两组，仍间隔 5 秒，再查注册状态。若此时总耗时已达 90 秒，则放弃搜网，为最多 300 秒的扫描和末尾测量留足时间。未增加请求或延长总时限。
 
-[模拟时钟测试](../../tests/test_alioth_cellular_radio_power_probe.py)覆盖等待中的文件交接、拔线、温度达到 40°C、掉线以及随后出现插卡、受限或已注册的情况。[收发对照](../../tests/test_alioth_cellular_radio_power_wire.py)同时生成两种时序，比较 23 组请求和合成应答的字节是否一致。实机的信号和搜网结果仍须分别验证。
+[模拟时钟测试](../../tests/test_alioth_cellular_radio_power_probe.py)覆盖等待中的文件交接、拔线、温度达到 40°C、掉线以及随后出现插卡、受限或已注册的情况。[收发对照](../../tests/test_alioth_cellular_radio_power_wire.py)同时生成两种时序，比较 23 组请求和合成应答的字节是否一致。[第九轮真机试验](../../docs/X55_RADIO.zh-CN.md#第九轮读到无卡信号)在搜网返回错误 70 后读到 LTE RSSI −52 dBm、RSRP −78 dBm。搜网前后均显示 LTE 和搜索中，未注册。
 
 ### 强度读数与可选字段
 
-前八轮和延时对照都向 `0x0020` 发送空参数。成功且 `readings=0` 只能说明没有得到通过校验的数值，无法从摘要区分字段缺失、无效值或未知制式。同一制式的主强度、强度列表和 RSSI 列表按此顺序保留首个有效读数。即使多项都有值，摘要也只计一次。
+所有发出 `0x0020` 的真机试验都使用空参数。成功且 `readings=0` 只能说明没有得到通过校验的数值，无法从摘要区分字段缺失、无效值或未知制式。同一制式的主强度、强度列表和 RSSI 列表按此顺序保留首个有效读数。即使多项都有值，摘要也只计一次。
 
 另用合成消息对照了 [libqmi 的请求掩码](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/libqmi-glib/qmi-enums-nas.h#L432-L457)。`0x0081` 指定 RSSI 和 LTE RSRP。ARM64 库识别了 [NAS 强度请求与回复](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L505-L626)的字段。测试把 RSSI 列表的无符号幅值 80 转为 −80 dBm，把有符号的 LTE RSRP −103 按 −103 dBm 读取。两个数字均为模拟输入。`0x004f` 和 `0x0020` 的字段号 `0x18` 含义不同，不能跨消息套用。
 
@@ -59,7 +59,7 @@
 
 消息号与字段布局核对了 libqmi 1.38.0 的 [UIM](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-uim.json#L19-L92)、[DMS](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-dms.json#L448-L465)、[NAS 强度及网络搜索](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L505-L678)、[NAS 注册状态](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L731-L759)和 [NAS 信号](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L3777-L3869)定义。
 
-从仓库根目录执行第一条命令即可运行[合成数据测试](../../tests/test_alioth_cellular_radio_qmi.py)。第二条命令还需要本仓的 Linux 构建缓存、ARM64 系统底包、用户和网络命名空间及 QEMU。该项在隔离环境中调用底包的 libqmi 1.38.0，逐字节对照六种请求与合成响应，并核对库解析出的字段。两条命令都不连接手机。实际有卡识别、网络注册、信号和射频状态须独立实测。
+从仓库根目录执行第一条命令即可运行[合成数据测试](../../tests/test_alioth_cellular_radio_qmi.py)。第二条命令还需要本仓的 Linux 构建缓存、ARM64 系统底包、用户和网络命名空间及 QEMU。该项在隔离环境中调用底包的 libqmi 1.38.0，逐字节对照六种请求与合成响应，并核对库解析出的字段。两条命令都不连接手机。第九轮的两个读数另有合成消息对照。实际有卡识别、网络注册、长期稳定性和射频状态仍须独立实测。
 
 ```sh
 python3 -IB tests/test_alioth_cellular_radio_qmi.py -v
