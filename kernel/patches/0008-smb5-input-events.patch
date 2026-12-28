@@ -1,0 +1,143 @@
+Subject: power: supply: pm8150b: keep cable and charge events coherent
+
+A cable edge can race the previous APSD result. During debounce keep
+checking the USB path but do not advertise the old charger. Keep the
+bounded, read-only detection policy. While conservative limit restoration
+is pending, preserve explicit disable, reject explicit enable and report
+unknown health unless a more specific hardware condition is present.
+Notify consumers of both recovery and exhausted retries.
+
+Omit voltage/current when the optional IIO conversion fails transiently.
+A raw timeout would make power_supply_uevent discard even the online and
+health fields. Do not mask errors when checking the USB power path.
+Also report the falling edge of the battery overvoltage interrupt.
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -290,6 +290,7 @@
+  * @user_limit_ua:	Additional ceiling requested through CURRENT_MAX
+  * @source_limit_ua:	Firmware input limit capped at the recovery request
+  * @observe_only:	Unverified firmware voltage or input settings
++ * @apsd_debounce:	Hide latched results from the previous cable
+  * @reset_pending:	Conservative limit not yet restored after an edge
+  * @apsd_polls:		Remaining passive polls for this attachment
+  * @status_change_work: Worker to handle plug/unplug events
+@@ -308,6 +309,7 @@
+ 	unsigned int user_limit_ua;
+ 	unsigned int source_limit_ua;
+ 	unsigned int apsd_polls;
++	bool apsd_debounce;
+ 	bool reset_pending;
+ 	bool observe_only;
+ 
+@@ -391,7 +393,7 @@
+ 	rc = smb5_get_prop_usb_online(chip, &usb_online);
+ 	if (rc)
+ 		return rc;
+-	if (!usb_online) {
++	if (!usb_online || chip->apsd_debounce) {
+ 		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ 		return 0;
+ 	}
+@@ -437,7 +439,10 @@
+ 
+ static int smb5_get_usb_type(struct smb5_chip *chip, int *val)
+ {
+-	int rc = smb5_apsd_get_charger_type(chip, val);
++	int rc;
++
++	guard(mutex)(&chip->input_lock);
++	rc = smb5_apsd_get_charger_type(chip, val);
+ 
+ 	/* A pending detection must not suppress the whole power_supply uevent. */
+ 	if (rc == -EINPROGRESS) {
+@@ -572,7 +577,9 @@
+ {
+ 	if (val > 1)
+ 		return -EINVAL;
+-	if (val && chip->observe_only)
++
++	guard(mutex)(&chip->input_lock);
++	if (val && (chip->observe_only || chip->reset_pending))
+ 		return -EPERM;
+ 
+ 	return regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+@@ -595,11 +602,13 @@
+ 		if (rc)
+ 			goto retry;
+ 		chip->reset_pending = false;
++		power_supply_changed(chip->chg_psy);
+ 		/* The previous cable's APSD result may still be latched. */
+ 		schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(1500));
+ 		return;
+ 	}
+ 
++	chip->apsd_debounce = false;
+ 	rc = smb5_apsd_get_charger_type(chip, &type);
+ 	if (rc == -EINPROGRESS)
+ 		goto retry;
+@@ -615,6 +624,8 @@
+ 	if (chip->apsd_polls) {
+ 		chip->apsd_polls--;
+ 		schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(250));
++	} else if (chip->reset_pending) {
++		power_supply_changed(chip->chg_psy);
+ 	}
+ }
+ 
+@@ -629,6 +640,12 @@
+ 		return rc ?: -ENODATA;
+ 
+ 	rc = iio_read_channel_processed(chan, &uv);
++	/* Missing optional telemetry must not abort the entire supply uevent. */
++	if (rc == -ETIMEDOUT || rc == -EAGAIN || rc == -EIO) {
++		dev_err_ratelimited(chip->dev, "USB %s measurement failed: %d\n",
++				    amperage ? "current" : "voltage", rc);
++		return -ENODATA;
++	}
+ 	if (rc < 0)
+ 		return rc;
+ 	if (uv < 0)
+@@ -655,6 +672,8 @@
+ 	int rc;
+ 	unsigned int stat;
+ 
++	guard(mutex)(&chip->input_lock);
++
+ 	rc = regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2,
+ 			 &stat);
+ 	if (rc < 0) {
+@@ -682,7 +701,7 @@
+ 		*val = POWER_SUPPLY_HEALTH_COOL;
+ 	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_BIT)
+ 		*val = POWER_SUPPLY_HEALTH_WARM;
+-	else if (chip->observe_only)
++	else if (chip->observe_only || chip->reset_pending)
+ 		*val = POWER_SUPPLY_HEALTH_UNKNOWN;
+ 	else
+ 		*val = POWER_SUPPLY_HEALTH_GOOD;
+@@ -764,11 +783,11 @@
+ 	if (regmap_read(chip->regmap, chip->base + BATTERY_CHARGER_STATUS_2, &status))
+ 		return IRQ_HANDLED;
+ 
+-	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT) {
+-		/* The hardware stops charging automatically */
++	if (status & CHARGER_ERROR_STATUS_BAT_OV_BIT)
+ 		dev_err(chip->dev, "battery overvoltage detected\n");
+-		power_supply_changed(chip->chg_psy);
+-	}
++
++	/* Notify on recovery as well as on the rising edge. */
++	power_supply_changed(chip->chg_psy);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -779,6 +798,7 @@
+ 
+ 	guard(mutex)(&chip->input_lock);
+ 	chip->apsd_polls = SMB5_APSD_POLLS;
++	chip->apsd_debounce = true;
+ 	chip->reset_pending = !chip->observe_only && smb5_reduce_input(chip);
+ 	if (chip->reset_pending)
+ 		dev_err_ratelimited(chip->dev, "Failed to reset USB input limit\n");

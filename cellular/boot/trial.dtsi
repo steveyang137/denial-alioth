@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/* Appended only to the X55 enumeration DTS for the temporary boot test. */
+&alioth_sdx55m {
+	/delete-property/ status;
+	qcom,flashless;
+};
+
+&{/chosen} {
+	denial,x55-boot = "v1";
+};

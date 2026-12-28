@@ -1,0 +1,184 @@
+Subject: power: supply: pm8150b: keep firmware safeguards and wire wake IRQs
+
+Do not clear the watchdog, its bite-to-disable policy or an existing
+input suspend. Do not force charging on when probing. Service a bark
+before touching the input limit, without dereferencing an unregistered
+power_supply. Balance its optional wake IRQ, and manage cable wakeup on
+the actual platform device. Reject non-boolean charge commands and
+treat ambiguous high-voltage results as unknown.
+
+Based on qpnp-smb5.c and smb5-reg.h from the Xiaomi SM8250 vendor tree
+and the wakeup pattern in drivers/power/supply/qcom_smbx.c.
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -293,7 +293,7 @@
+  * @apsd_polls:		Remaining passive polls for this attachment
+  * @status_change_work: Worker to handle plug/unplug events
+  * @cable_irq:		USB plugin IRQ
+- * @wakeup_enabled:	If the cable IRQ will cause a wakeup
++ * @bark_irq:		PMIC watchdog interrupt, separate from USB-in detection
+  * @usb_in_i_chan:	USB_IN current measurement channel
+  * @usb_in_v_chan:	USB_IN voltage measurement channel
+  * @chg_psy:		Charger power supply instance
+@@ -311,7 +311,7 @@
+ 
+ 	struct delayed_work status_change_work;
+ 	int cable_irq;
+-	bool wakeup_enabled;
++	int bark_irq;
+ 
+ 	struct iio_channel *usb_in_i_chan;
+ 	struct iio_channel *usb_in_v_chan;
+@@ -401,6 +401,12 @@
+ 	}
+ 	if (!(apsd_stat & APSD_DTC_STATUS_DONE_BIT))
+ 		return -EINPROGRESS;
++
++	/* A QC result can retain DCP in the result byte. Never promote it. */
++	if (apsd_stat & QC_CHARGER_BIT) {
++		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		return 0;
++	}
+ 
+ 	rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS, &stat);
+ 	if (rc < 0) {
+@@ -538,8 +544,11 @@
+ 
+ static int smb5_set_prop_charging_enabled(struct smb5_chip *chip, unsigned int val)
+ {
++	if (val > 1)
++		return -EINVAL;
++
+ 	return regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+-					CHARGING_ENABLE_CMD_BIT, val ? CHARGING_ENABLE_CMD_BIT : 0);
++				  CHARGING_ENABLE_CMD_BIT, val ? CHARGING_ENABLE_CMD_BIT : 0);
+ }
+ 
+ static void smb5_status_change_work(struct work_struct *work)
+@@ -779,8 +788,7 @@
+ 	struct smb5_chip *chip = data;
+ 	int rc;
+ 
+-	power_supply_changed(chip->chg_psy);
+-
++	/* This IRQ can fire before the power supply is registered. */
+ 	rc = regmap_write(chip->regmap, chip->base + BARK_BITE_WDOG_PET,
+ 			  BARK_BITE_WDOG_PET_BIT);
+ 	if (rc < 0)
+@@ -805,7 +813,6 @@
+ 
+ /* Init sequence derived from vendor downstream driver */
+ static const struct smb5_register smb5_init_seq[] = {
+-	{ .addr = USBIN_CMD_IL, .mask = USBIN_SUSPEND_BIT, .val = 0 },
+ 	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
+ 	/* TCPM owns Type-C and VCONN. Only set the USBIN BC1.2 trigger. */
+ 	{ .addr = TYPE_C_CFG,
+@@ -817,7 +824,7 @@
+ 	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+ 		  HVDCP_EN_BIT | BC1P2_SRC_DETECT_BIT,
+ 	  .val = BC1P2_SRC_DETECT_BIT },
+-	/* Set the default SDP charger type to a 500ma USB 2.0 port */
++	/* Keep hardware auto mode. The ICL register is a request. */
+ 	{ .addr = USBIN_ICL_OPTIONS,
+ 	  .mask = USBIN_MODE_CHG_BIT,
+ 	  .val = USBIN_MODE_CHG_BIT },
+@@ -826,12 +833,6 @@
+ 	  .val = 0 },
+ 	{ .addr = USBIN_LOAD_CFG,
+ 	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
+-	  .val = 0 },
+-	/* Disable watchdog */
+-	{ .addr = SNARL_BARK_BITE_WD_CFG, .mask = 0xff, .val = 0 },
+-	{ .addr = WD_CFG,
+-	  .mask = WATCHDOG_TRIGGER_AFP_EN_BIT | WDOG_TIMER_EN_ON_PLUGIN_BIT |
+-		  BARK_WDOG_INT_EN_BIT,
+ 	  .val = 0 },
+ 	/*
+ 	 * Enable Automatic Input Current Limit, this will slowly ramp up the current
+@@ -843,9 +844,6 @@
+ 			| USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT,
+ 	  .val = USBIN_AICL_PERIODIC_RERUN_EN_BIT | USBIN_AICL_ADC_EN_BIT
+ 			| USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT },
+-	{ .addr = CHARGING_ENABLE_CMD,
+-	  .mask = CHARGING_ENABLE_CMD_BIT,
+-	  .val = CHARGING_ENABLE_CMD_BIT },
+ };
+ 
+ static int smb5_init_hw(struct smb5_chip *chip)
+@@ -888,6 +886,37 @@
+ 	return 0;
+ }
+ 
++static void smb5_disable_bark_wake(void *data)
++{
++	struct smb5_chip *chip = data;
++
++	disable_irq_wake(chip->bark_irq);
++}
++
++static int smb5_prepare_watchdog(struct smb5_chip *chip)
++{
++	unsigned int cfg;
++	int rc;
++
++	rc = smb5_init_irq(chip, &chip->bark_irq, "wdog-bark", smb5_handle_wdog_bark);
++	if (rc)
++		return rc;
++
++	/* Firmware owns the timer, bite timeout and charge cutoff policy. */
++	rc = regmap_read(chip->regmap, chip->base + WD_CFG, &cfg);
++	if (rc)
++		return rc;
++
++	if (!(cfg & BARK_WDOG_INT_EN_BIT))
++		return 0;
++
++	rc = enable_irq_wake(chip->bark_irq);
++	if (rc)
++		return rc;
++
++	return devm_add_action_or_reset(chip->dev, smb5_disable_bark_wake, chip);
++}
++
+ static int smb5_probe(struct platform_device *pdev)
+ {
+ 	struct power_supply_config supply_config = {};
+@@ -922,6 +951,10 @@
+ 		return dev_err_probe(chip->dev, PTR_ERR(chip->usb_in_i_chan),
+ 				     "Couldn't get usb_in_i_uv IIO channel\n");
+ 	}
++
++	rc = smb5_prepare_watchdog(chip);
++	if (rc)
++		return dev_err_probe(chip->dev, rc, "Cannot service charger watchdog\n");
+ 
+ 	mutex_init(&chip->input_lock);
+ 	chip->user_limit_ua = BC12_CURRENT_UA;
+@@ -973,18 +1006,19 @@
+ 			   smb5_handle_usb_icl_change);
+ 	if (rc < 0)
+ 		return rc;
+-	rc = smb5_init_irq(chip, &irq, "wdog-bark", smb5_handle_wdog_bark);
++
++	rc = devm_device_init_wakeup(chip->dev);
+ 	if (rc < 0)
+-		return rc;
+-
+-	rc = dev_pm_set_wake_irq(chip->dev, chip->cable_irq);
++		return dev_err_probe(chip->dev, rc, "Cannot register wakeup source\n");
++
++	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
+ 	if (rc < 0)
+ 		return dev_err_probe(chip->dev, rc, "Couldn't set wake irq\n");
+ 
+ 	platform_set_drvdata(pdev, chip);
+ 
+-	/* Initialise charger state */
+-	schedule_delayed_work(&chip->status_change_work, 0);
++	/* Use the same debounce period at boot as on a fresh attachment. */
++	schedule_delayed_work(&chip->status_change_work, msecs_to_jiffies(1500));
+ 
+ 	return 0;
+ }

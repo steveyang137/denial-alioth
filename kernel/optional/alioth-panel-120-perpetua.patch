@@ -1,0 +1,44 @@
+Subject: [PATCH] drm/panel: samsung-ams667xx01: use Perpetua's Alioth 120 Hz timing
+
+Use only the preferred 1080x2400 timing from denialwm/linux-perpetua
+0b5702555ff8b371590cb030b69667ad1266d0d7, drivers/gpu/drm/panel/
+panel-samsung-ams667xx01.c:199-216.  Its Alioth port (#268) reports
+120 Hz operation on K40.  This does not establish actual panel scan
+frequency on this board or in this kernel.
+
+On the 7.2 SM8250 command-mode path, the existing 32 horizontal blanking
+clocks leave 392 after DSC including active data.  The larger blanking
+budget requests 576 clocks per line, close to Xiaomi's 1.10 Gbit/s per
+lane.  Vtotal also permits a nominal MDP vote without changing the OPP
+table.  Keep the 90 Hz alternative, panel commands, PPS, power sequencing,
+DSC packing, regulators, PHY and global display driver code untouched.
+
+--- a/drivers/gpu/drm/panel/panel-samsung-ams667xx01.c
++++ b/drivers/gpu/drm/panel/panel-samsung-ams667xx01.c
+@@ -188,14 +188,19 @@
+ static const struct drm_display_mode alioth_modes[] = {
+ 	{
+-		.clock = (1080 + 16 + 8 + 8) * (2400 + 4 + 4 + 8) * 120 / 1000,
++		/*
++		 * Keep DSI lane clock near stock 1.10 Gbps (~4.73 ms frame TX)
++		 * and request 460 MHz nom MDP clock so 120 Hz has margin under
++		 * compositor/OSD transitions and idle power-collapse wakeup.
++		 */
++		.clock = (1080 + 104 + 8 + 104) * (2400 + 100 + 8 + 158) * 120 / 1000,
+ 		.hdisplay = 1080,
+-		.hsync_start = 1080 + 16,
+-		.hsync_end = 1080 + 16 + 8,
+-		.htotal = 1080 + 16 + 8 + 8,
++		.hsync_start = 1080 + 104,
++		.hsync_end = 1080 + 104 + 8,
++		.htotal = 1080 + 104 + 8 + 104,
+ 		.vdisplay = 2400,
+-		.vsync_start = 2400 + 4,
+-		.vsync_end = 2400 + 4 + 4,
+-		.vtotal = 2400 + 4 + 4 + 8,
++		.vsync_start = 2400 + 100,
++		.vsync_end = 2400 + 100 + 8,
++		.vtotal = 2400 + 100 + 8 + 158,
+ 		.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+ 	},
+ 	{

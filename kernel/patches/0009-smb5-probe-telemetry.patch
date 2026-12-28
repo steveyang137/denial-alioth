@@ -1,0 +1,123 @@
+Subject: power: supply: pm8150b: preserve monitoring if USB policy init fails
+
+Probe already has a monitoring-only mode for invalid firmware input
+settings. Use the same mode if the second ICL access or a later USB
+policy update fails. Do not retry or undo partial writes. Keep servicing
+the firmware watchdog and retain fault reporting and explicit disable.
+Missing essential resources or failure to establish IRQ handling are
+still fatal. Debounce initial APSD reads like a plug event.
+
+Reject manual ICL writes during recovery rather than replacing an
+unverified value. Recheck firmware limits on explicit setters without
+moving the original ceiling. Reject explicit enable above the requested
+limit, and always leave the explicit disable operation available.
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -556,6 +556,8 @@
+ 	return smb5_apply_limit(chip, chip->user_limit_ua, chip->source_limit_ua);
+ }
+ 
++static bool smb5_input_settings_valid(struct smb5_chip *chip, unsigned int *icl_ua);
++
+ static int smb5_set_current_limit(struct smb5_chip *chip, int val)
+ {
+ 	int rc;
+@@ -566,6 +568,8 @@
+ 		return -EPERM;
+ 
+ 	guard(mutex)(&chip->input_lock);
++	if (chip->reset_pending || !smb5_input_settings_valid(chip, NULL))
++		return -EPERM;
+ 	rc = smb5_apply_limit(chip, val, chip->source_limit_ua);
+ 	if (!rc)
+ 		chip->user_limit_ua = val;
+@@ -575,11 +579,14 @@
+ 
+ static int smb5_set_prop_charging_enabled(struct smb5_chip *chip, unsigned int val)
+ {
++	unsigned int icl_ua;
++
+ 	if (val > 1)
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&chip->input_lock);
+-	if (val && (chip->observe_only || chip->reset_pending))
++	if (val && (chip->observe_only || chip->reset_pending ||
++		    !smb5_input_settings_valid(chip, &icl_ua) || icl_ua > chip->user_limit_ua))
+ 		return -EPERM;
+ 
+ 	return regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+@@ -888,10 +895,10 @@
+ 					chip->base + smb5_init_seq[i].addr,
+ 					smb5_init_seq[i].mask,
+ 					smb5_init_seq[i].val);
+-		if (rc < 0)
+-			return dev_err_probe(chip->dev, rc,
+-					     "%s: init command %d failed\n",
+-					     __func__, i);
++		if (rc < 0) {
++			dev_err(chip->dev, "Input init command %d failed: %d\n", i, rc);
++			return rc;
++		}
+ 	}
+ 	return 0;
+ }
+@@ -949,7 +956,7 @@
+ 	return devm_add_action_or_reset(chip->dev, smb5_disable_bark_wake, chip);
+ }
+ 
+-static bool smb5_input_settings_valid(struct smb5_chip *chip)
++static bool smb5_input_settings_valid(struct smb5_chip *chip, unsigned int *icl_ua)
+ {
+ 	struct fwnode_handle *battery;
+ 	unsigned int fv, icl, max_uv;
+@@ -973,13 +980,15 @@
+ 	if (rc || !icl || icl > PM8150B_MAX_ICL_CODE)
+ 		return false;
+ 
+-	chip->source_limit_ua = min(icl * CURRENT_SCALE_FACTOR, (unsigned int)SDP_CURRENT_UA);
++	if (icl_ua)
++		*icl_ua = icl * CURRENT_SCALE_FACTOR;
+ 	return true;
+ }
+ 
+ static int smb5_probe(struct platform_device *pdev)
+ {
+ 	struct power_supply_config supply_config = {};
++	unsigned int icl_ua;
+ 	struct power_supply_desc *desc;
+ 	struct smb5_chip *chip;
+ 	int rc, irq;
+@@ -1017,20 +1026,23 @@
+ 		return dev_err_probe(chip->dev, rc, "Cannot service charger watchdog\n");
+ 
+ 	mutex_init(&chip->input_lock);
++	chip->apsd_debounce = true;
+ 	chip->apsd_polls = SMB5_APSD_POLLS;
+-	chip->observe_only = !smb5_input_settings_valid(chip);
++	chip->observe_only = !smb5_input_settings_valid(chip, &icl_ua);
+ 	if (chip->observe_only) {
+ 		/* Retain telemetry and the explicit disable command. */
+ 		dev_warn(chip->dev, "Cannot verify firmware FV/ICL, leaving input policy alone\n");
+ 	} else {
++		chip->source_limit_ua = min_t(unsigned int, icl_ua, SDP_CURRENT_UA);
+ 		chip->user_limit_ua = chip->source_limit_ua;
+ 		rc = smb5_reduce_input(chip);
+-		if (rc)
+-			return dev_err_probe(chip->dev, rc, "Failed to set initial USB limit\n");
+-
+-		rc = smb5_init_hw(chip);
+-		if (rc < 0)
+-			return rc;
++		if (!rc)
++			rc = smb5_init_hw(chip);
++		if (rc) {
++			/* Keep watchdog service and explicit disable after a partial init. */
++			chip->observe_only = true;
++			dev_err(chip->dev, "USB policy init failed (%d), monitoring only\n", rc);
++		}
+ 	}
+ 
+ 	supply_config.drv_data = chip;

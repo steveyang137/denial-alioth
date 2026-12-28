@@ -1,0 +1,228 @@
+Subject: power: supply: pm8150b: distinguish input power from charge state
+
+Use PM8150B charge state encodings. Report physical presence separately
+from a valid USB input. Do not interpret OTG or an absent reading as a
+measurement of zero. ADC5 USB_IN_I is voltage at 0.2 V/A in buck mode;
+USB_IN_V_16 has already been prescaled. The fuel gauge independently
+reports net battery current.
+
+See drivers/power/supply/qcom/{smb5-reg.h,smb5-lib.c} in
+LineageOS/android_kernel_xiaomi_sm8250 lineage-22.2 and
+https://lists.openwall.net/linux-kernel/2026/08/20/747 .
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -95,6 +95,9 @@
+ #define P_PATH_POWER_PATH_MASK				GENMASK(2, 1)
+ #define P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT		BIT(0)
+ 
++#define DCDC_CMD_OTG				0x140
++#define DCDC_OTG_EN_BIT				BIT(0)
++
+ #define OTG_CFG					0x153
+ #define OTG_RESERVED_BIT			BIT(7)
+ #define FAST_ROLE_SWAP_START_OPTION_BIT		BIT(6)
+@@ -261,13 +264,13 @@
+ /* clang-format on */
+ 
+ enum charger_status {
+-	TRICKLE_CHARGE = 0,
++	INHIBIT_CHARGE = 0,
++	TRICKLE_CHARGE,
+ 	PRE_CHARGE,
+-	FAST_CHARGE,
+ 	FULLON_CHARGE,
+ 	TAPER_CHARGE,
+ 	TERMINATE_CHARGE,
+-	INHIBIT_CHARGE,
++	PAUSE_CHARGE,
+ 	DISABLE_CHARGE,
+ };
+ 
+@@ -324,12 +327,13 @@
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_USB_TYPE,
+ 	POWER_SUPPLY_PROP_CHARGING_ENABLED,
+ };
+ 
+-static int smb5_get_prop_usb_online(struct smb5_chip *chip, int *val)
++static int smb5_get_prop_usb_present(struct smb5_chip *chip, int *val)
+ {
+ 	unsigned int stat;
+ 	int rc;
+@@ -341,6 +345,34 @@
+ 	}
+ 
+ 	*val = (stat & USBIN_PLUGIN_RT_STS_BIT) ? 1 : 0;
++	return 0;
++}
++
++/* Exclude the local OTG supply even if VBUS happens to be high. */
++static int smb5_get_prop_usb_online(struct smb5_chip *chip, int *val)
++{
++	unsigned int path, otg;
++	int present, rc;
++
++	rc = smb5_get_prop_usb_present(chip, &present);
++	if (rc)
++		return rc;
++	if (!present) {
++		*val = 0;
++		return 0;
++	}
++
++	rc = regmap_read(chip->regmap, chip->base + DCDC_CMD_OTG, &otg);
++	if (rc)
++		return rc;
++
++	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &path);
++	if (rc)
++		return rc;
++
++	*val = !(otg & DCDC_OTG_EN_BIT) && !(path & P_PATH_USBIN_SUSPEND_STS_BIT) &&
++	       (path & P_PATH_USE_USBIN_BIT) && (path & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
++
+ 	return 0;
+ }
+ 
+@@ -351,13 +383,15 @@
+ static int smb5_apsd_get_charger_type(struct smb5_chip *chip, int *val)
+ {
+ 	unsigned int apsd_stat, stat;
+-	int usb_online = 0;
++	int usb_online;
+ 	int rc;
+ 
+ 	rc = smb5_get_prop_usb_online(chip, &usb_online);
++	if (rc)
++		return rc;
+ 	if (!usb_online) {
+ 		*val = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+-		return rc;
++		return 0;
+ 	}
+ 
+ 	rc = regmap_read(chip->regmap, chip->base + APSD_STATUS, &apsd_stat);
+@@ -421,13 +455,15 @@
+ static int smb5_get_prop_status(struct smb5_chip *chip, int *val)
+ {
+ 	unsigned char stat[2];
+-	int usb_online = 0;
++	int usb_online;
+ 	int rc;
+ 
+ 	rc = smb5_get_prop_usb_online(chip, &usb_online);
++	if (rc)
++		return rc;
+ 	if (!usb_online) {
+ 		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+-		return rc;
++		return 0;
+ 	}
+ 
+ 	rc = regmap_bulk_read(chip->regmap,
+@@ -438,7 +474,7 @@
+ 		return rc;
+ 	}
+ 
+-	if (stat[1] & VBATT_GTET_INHIBIT_BIT) {
++	if (stat[1] & (VBATT_GTET_INHIBIT_BIT | CHARGER_ERROR_STATUS_BAT_OV_BIT)) {
+ 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		return 0;
+ 	}
+@@ -448,16 +484,16 @@
+ 	switch (stat[0]) {
+ 	case TRICKLE_CHARGE:
+ 	case PRE_CHARGE:
+-	case FAST_CHARGE:
+ 	case FULLON_CHARGE:
+ 	case TAPER_CHARGE:
+ 		*val = POWER_SUPPLY_STATUS_CHARGING;
+ 		return rc;
++	case INHIBIT_CHARGE:
++	case PAUSE_CHARGE:
+ 	case DISABLE_CHARGE:
+ 		*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		return rc;
+ 	case TERMINATE_CHARGE:
+-	case INHIBIT_CHARGE:
+ 		*val = POWER_SUPPLY_STATUS_FULL;
+ 		return rc;
+ 	default:
+@@ -558,25 +594,36 @@
+ 	}
+ }
+ 
+-static int smb5_get_iio_chan(struct smb5_chip *chip, struct iio_channel *chan,
+-			     int *val)
+-{
+-	int status, rc;
+-
+-	rc = smb5_get_prop_status(chip, &status);
+-	if (rc)
+-		return rc;
+-	if (status != POWER_SUPPLY_STATUS_CHARGING) {
+-		*val = 0;
+-		return 0;
+-	}
+-
+-	if (IS_ERR(chan)) {
+-		dev_err(chip->dev, "Failed to chan, err = %li", PTR_ERR(chan));
+-		return PTR_ERR(chan);
+-	}
+-
+-	return iio_read_channel_processed(chan, val);
++static int smb5_get_input(struct smb5_chip *chip, bool amperage, int *val)
++{
++	struct iio_channel *chan = amperage ? chip->usb_in_i_chan : chip->usb_in_v_chan;
++	int online, uv, rc;
++
++	/* An idle or full battery can still have a valid USB input path. */
++	rc = smb5_get_prop_usb_online(chip, &online);
++	if (rc || !online)
++		return rc ?: -ENODATA;
++
++	rc = iio_read_channel_processed(chan, &uv);
++	if (rc < 0)
++		return rc;
++	if (uv < 0)
++		return -ENODATA;
++
++	/* Discard the conversion if the input went away or changed to OTG. */
++	rc = smb5_get_prop_usb_online(chip, &online);
++	if (rc || !online)
++		return rc ?: -ENODATA;
++
++	/*
++	 * PM8150B USB_IN_I measures 0.2 V/A in buck mode, in microvolts.
++	 * USB_IN_V_16 is already scaled by the ADC driver.
++	 */
++	if (amperage && uv > INT_MAX / 5)
++		return -ERANGE;
++	*val = amperage ? uv * 5 : uv;
++
++	return 0;
+ }
+ 
+ static int smb5_get_prop_health(struct smb5_chip *chip, int *val)
+@@ -633,11 +680,11 @@
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		return smb5_get_current_limit(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+-		return smb5_get_iio_chan(chip, chip->usb_in_i_chan,
+-					 &val->intval);
++		return smb5_get_input(chip, true, &val->intval);
+ 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+-		return smb5_get_iio_chan(chip, chip->usb_in_v_chan,
+-					 &val->intval);
++		return smb5_get_input(chip, false, &val->intval);
++	case POWER_SUPPLY_PROP_PRESENT:
++		return smb5_get_prop_usb_present(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_ONLINE:
+ 		return smb5_get_prop_usb_online(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_STATUS:

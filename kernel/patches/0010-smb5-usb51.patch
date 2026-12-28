@@ -1,0 +1,284 @@
+Subject: power: supply: pm8150b: preserve the active USB51 input limit
+
+USB51 current is selected separately from USBIN_CURRENT_LIMIT_CFG.
+Do not turn a firmware 100 or 150 mA selection into automatic mode on
+probe. Keep the active USB51 ceiling on later edges and explicit writes.
+When an SDP selection exceeds the recovery limit, round down to a
+representable step without changing the mode. Reduce the high-current
+request before releasing an HC override. Keep monitoring on unknown or
+unsupported modes and never block an explicit charge disable.
+
+The encoding is documented in smblib_icl_override() and set_sdp_current()
+of LineageOS/android_kernel_xiaomi_sm8250, commit
+a04dba03999b36cc8f472c014063395b41fb1022.
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -288,7 +288,7 @@
+  * @regmap:		Register map
+  * @input_lock:		Protects plug events and USB input limit programming
+  * @user_limit_ua:	Additional ceiling requested through CURRENT_MAX
+- * @source_limit_ua:	Firmware input limit capped at the recovery request
++ * @source_limit_ua:	Firmware and USB51 ceilings capped at the recovery request
+  * @observe_only:	Unverified firmware voltage or input settings
+  * @apsd_debounce:	Hide latched results from the previous cable
+  * @reset_pending:	Conservative limit not yet restored after an edge
+@@ -530,33 +530,157 @@
+ 	return 0;
+ }
+ 
+-static int smb5_apply_limit(struct smb5_chip *chip, unsigned int user_ua,
+-			    unsigned int source_ua)
+-{
+-	unsigned int limit = min(user_ua, source_ua);
+-
+-	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+-			    limit / CURRENT_SCALE_FACTOR);
+-}
++/*
++ * USB51 has an independent limit in USBIN_ICL_OPTIONS. The 50 mA
++ * register alone cannot tell us what firmware selected for an SDP.
++ * Only accept the combinations documented by smblib_icl_override().
++ */
++static int smb5_input_mode(struct smb5_chip *chip, unsigned int *usb51, bool *hc)
++{
++	unsigned int options, cmd, load;
++	int rc;
++
++	rc = regmap_read(chip->regmap, chip->base + CMD_ICL_OVERRIDE, &cmd);
++	if (rc)
++		return rc;
++	rc = regmap_read(chip->regmap, chip->base + USBIN_LOAD_CFG, &load);
++	if (rc)
++		return rc;
++	rc = regmap_read(chip->regmap, chip->base + USBIN_ICL_OPTIONS, &options);
++	if (rc)
++		return rc;
++
++	*hc = !!(load & ICL_OVERRIDE_AFTER_APSD_BIT);
++	*usb51 = 0;
++	if (options & USBIN_MODE_CHG_BIT) {
++		/* HW_AUTO or SW_OVERRIDE_HC. Leave NO_CC and unknowns alone. */
++		return cmd & ICL_OVERRIDE_BIT ? -ENODATA : 0;
++	}
++	if (!(cmd & ICL_OVERRIDE_BIT) || *hc)
++		return -ENODATA;
++
++	if (options & USB51_MODE_BIT)
++		*usb51 = options & CFG_USB3P0_SEL_BIT ? 900000 : 500000;
++	else
++		*usb51 = options & CFG_USB3P0_SEL_BIT ? 150000 : 100000;
++	return 0;
++}
++
++static unsigned int smb5_usb51_floor(unsigned int ua)
++{
++	if (ua >= 500000)
++		return 500000;
++	if (ua >= 150000)
++		return 150000;
++	return ua >= 100000 ? 100000 : 0;
++}
++
++static int smb5_program_limit(struct smb5_chip *chip, unsigned int ua, bool manual)
++{
++	unsigned int raw, usb51, target, limit, bits;
++	bool hc;
++	int rc;
++
++	rc = smb5_input_mode(chip, &usb51, &hc);
++	if (rc)
++		return rc;
++	rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &raw);
++	if (rc)
++		return rc;
++	if (!raw || raw > PM8150B_MAX_ICL_CODE)
++		return -ENODATA;
++
++	/* A new firmware reduction can be stricter than our last request. */
++	if (raw < chip->user_limit_ua / CURRENT_SCALE_FACTOR)
++		chip->source_limit_ua = min(chip->source_limit_ua, raw * CURRENT_SCALE_FACTOR);
++	limit = chip->source_limit_ua;
++	if (usb51) {
++		limit = min(limit, min(usb51, raw * CURRENT_SCALE_FACTOR));
++		limit = smb5_usb51_floor(limit);
++		if (!limit)
++			return -ENODATA;
++		/* Do not undo a low USB51 setting on a later transition to auto. */
++		chip->source_limit_ua = limit;
++		if (manual && ua < 100000)
++			return -EINVAL;
++	} else if (!manual) {
++		limit = min(limit, raw * CURRENT_SCALE_FACTOR);
++	}
++	if (manual && ua > limit)
++		return -EPERM;
++	target = min(ua, limit);
++
++	if (usb51) {
++		target = smb5_usb51_floor(target);
++		if (!target)
++			return -ENODATA;
++		if (target < usb51) {
++			/* Recheck the active step before touching the two SDP bits. */
++			rc = smb5_input_mode(chip, &usb51, &hc);
++			if (rc || usb51 < target)
++				return rc ?: -EAGAIN;
++			bits = target == 500000 ? USB51_MODE_BIT :
++			       target == 150000 ? CFG_USB3P0_SEL_BIT : 0;
++			rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++						CFG_USB3P0_SEL_BIT | USB51_MODE_BIT, bits);
++			if (rc)
++				return rc;
++			rc = smb5_input_mode(chip, &usb51, &hc);
++			if (rc || !usb51 || usb51 > target)
++				return rc ?: -EIO;
++			target = usb51;
++			chip->source_limit_ua = min(chip->source_limit_ua, target);
++			rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
++					 &raw);
++			if (rc || !raw || raw > PM8150B_MAX_ICL_CODE ||
++			    raw * CURRENT_SCALE_FACTOR < target)
++				return rc ?: -EAGAIN;
++		}
++	}
++
++	/* Bound the latent high-current request before clearing an HC override. */
++	if (raw != target / CURRENT_SCALE_FACTOR) {
++		rc = regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
++				  target / CURRENT_SCALE_FACTOR);
++		if (rc)
++			return rc;
++		rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &raw);
++		if (rc || !raw || raw > target / CURRENT_SCALE_FACTOR)
++			return rc ?: -EIO;
++	}
++	if (hc) {
++		rc = smb5_input_mode(chip, &usb51, &hc);
++		if (rc || usb51)
++			return rc ?: -EAGAIN;
++		if (hc) {
++			rc = regmap_update_bits(chip->regmap, chip->base + USBIN_LOAD_CFG,
++						ICL_OVERRIDE_AFTER_APSD_BIT, 0);
++			if (rc)
++				return rc;
++			rc = smb5_input_mode(chip, &usb51, &hc);
++			if (rc || hc || usb51)
++				return rc ?: -EIO;
++		}
++	}
++	return 0;
++}
++
++static bool smb5_input_settings_valid(struct smb5_chip *chip, unsigned int *icl_ua);
+ 
+ static int smb5_reduce_input(struct smb5_chip *chip)
+ {
+-	unsigned int icl;
+-	int rc;
+-
+-	/* An attach or a retry must never restore a previously higher value. */
+-	rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &icl);
+-	if (rc)
+-		return rc;
+-	if (!icl || icl > PM8150B_MAX_ICL_CODE)
++	if (!smb5_input_settings_valid(chip, NULL))
+ 		return -ENODATA;
+-	if (icl <= chip->user_limit_ua / CURRENT_SCALE_FACTOR)
+-		return 0;
+-
+-	return smb5_apply_limit(chip, chip->user_limit_ua, chip->source_limit_ua);
+-}
+-
+-static bool smb5_input_settings_valid(struct smb5_chip *chip, unsigned int *icl_ua);
++	return smb5_program_limit(chip, chip->user_limit_ua, false);
++}
++
++static void smb5_recheck_input(struct smb5_chip *chip)
++{
++	chip->reset_pending = true;
++	chip->apsd_debounce = true;
++	chip->apsd_polls = SMB5_APSD_POLLS;
++	mod_delayed_work(system_percpu_wq, &chip->status_change_work, 0);
++}
+ 
+ static int smb5_set_current_limit(struct smb5_chip *chip, int val)
+ {
+@@ -564,29 +688,38 @@
+ 
+ 	if (val < CURRENT_SCALE_FACTOR || val > SDP_CURRENT_UA)
+ 		return -EINVAL;
+-	if (chip->observe_only || (unsigned int)val > chip->source_limit_ua)
++
++	guard(mutex)(&chip->input_lock);
++	if (chip->observe_only || chip->reset_pending ||
++	    (unsigned int)val > chip->source_limit_ua ||
++	    !smb5_input_settings_valid(chip, NULL))
+ 		return -EPERM;
+-
+-	guard(mutex)(&chip->input_lock);
+-	if (chip->reset_pending || !smb5_input_settings_valid(chip, NULL))
+-		return -EPERM;
+-	rc = smb5_apply_limit(chip, val, chip->source_limit_ua);
++	rc = smb5_program_limit(chip, val, true);
+ 	if (!rc)
+ 		chip->user_limit_ua = val;
+-
+-	return rc;
++	else if (rc != -EPERM && rc != -EINVAL) {
++		/* A failed transfer may have changed just one of the two limits. */
++		smb5_recheck_input(chip);
++		power_supply_changed(chip->chg_psy);
++	}
++
++	return rc == -ENODATA ? -EPERM : rc;
+ }
+ 
+ static int smb5_set_prop_charging_enabled(struct smb5_chip *chip, unsigned int val)
+ {
+-	unsigned int icl_ua;
++	unsigned int icl_ua, usb51, limit;
++	bool hc;
+ 
+ 	if (val > 1)
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&chip->input_lock);
++	limit = min(chip->source_limit_ua, chip->user_limit_ua);
+ 	if (val && (chip->observe_only || chip->reset_pending ||
+-		    !smb5_input_settings_valid(chip, &icl_ua) || icl_ua > chip->user_limit_ua))
++		    !smb5_input_settings_valid(chip, &icl_ua) || icl_ua > limit ||
++		    smb5_input_mode(chip, &usb51, &hc) || hc || usb51 > limit ||
++		    usb51 > icl_ua))
+ 		return -EPERM;
+ 
+ 	return regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+@@ -820,6 +953,10 @@
+ {
+ 	struct smb5_chip *chip = data;
+ 
++	guard(mutex)(&chip->input_lock);
++	/* Firmware may reselect USB51 after the insertion interrupt. */
++	if (!chip->observe_only && !chip->reset_pending && smb5_reduce_input(chip))
++		smb5_recheck_input(chip);
+ 	power_supply_changed(chip->chg_psy);
+ 
+ 	return IRQ_HANDLED;
+@@ -865,16 +1002,6 @@
+ 	  .mask = HVDCP_AUTH_ALG_EN_CFG_BIT | HVDCP_AUTONOMOUS_MODE_EN_CFG_BIT |
+ 		  HVDCP_EN_BIT | BC1P2_SRC_DETECT_BIT,
+ 	  .val = BC1P2_SRC_DETECT_BIT },
+-	/* Keep hardware auto mode. The ICL register is a request. */
+-	{ .addr = USBIN_ICL_OPTIONS,
+-	  .mask = USBIN_MODE_CHG_BIT,
+-	  .val = USBIN_MODE_CHG_BIT },
+-	{ .addr = CMD_ICL_OVERRIDE,
+-	  .mask = ICL_OVERRIDE_BIT,
+-	  .val = 0 },
+-	{ .addr = USBIN_LOAD_CFG,
+-	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
+-	  .val = 0 },
+ 	/*
+ 	 * Keep firmware ADC selection and timing. Enable automatic limiting.
+ 	 */

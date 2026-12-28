@@ -1,0 +1,85 @@
+--- a/alioth_ipcr.c
++++ b/alioth_ipcr.c
+@@ -50,6 +50,8 @@
+ 	return ret;
+ }
+ 
++#include "pr-transport.h"
++
+ static void radio_ul(struct mhi_device *mdev, struct mhi_result *r)
+ {
+ 	if (r->transaction_status)
+@@ -60,7 +62,6 @@
+ static void radio_dl(struct mhi_device *mdev, struct mhi_result *r)
+ {
+ 	unsigned long flags;
+-	u8 wire[TX_MAX];
+ 	int rc;
+ 
+ 	if (r->transaction_status || r->bytes_xferd > RADIO_RX) {
+@@ -70,10 +71,8 @@
+ 	spin_lock_irqsave(&radio_lock, flags);
+ 	if (handset != mdev || atomic_read(&fault))
+ 		goto done;
+-	rc = ipcr_receive(&radio_state, r->buf_addr, r->bytes_xferd, wire);
++	rc = pr_route(mdev, r->buf_addr, r->bytes_xferd);
+ 	memzero_explicit(r->buf_addr, r->bytes_xferd);
+-	if (rc > 0)
+-		rc = transmit(mdev, wire, rc);
+ 	if (!rc && !atomic_read(&fault))
+ 		rc = mhi_queue_buf(mdev, DMA_FROM_DEVICE, r->buf_addr, RADIO_RX, MHI_EOT);
+ 	if (rc)
+@@ -130,13 +129,14 @@
+ 	return len;
+ }
+ 
+-/* Hex encoding of a service number and a seven-byte empty QMI request.
++/* The only accepted TLV is the fixed DMS Online request, subject to two
++ * independent dual-slot checks and a single-use latch.
+  * "drop" just discards the local wait and reply, including on timeout.
+  * It never cancels a transaction over the air or restores the scan budget.
+  */
+ static ssize_t query_store(struct device_driver *drv, const char *buf, size_t n)
+ {
+-	u8 q[8], wire[TX_MAX];
++	u8 q[12], wire[TX_MAX];
+ 	bool drop = n == 5 && !memcmp(buf, "drop\n", 5);
+ 	struct mhi_device *mdev;
+ 	struct device *dev;
+@@ -145,7 +145,7 @@
+ 
+ 	if (!capable(CAP_SYS_ADMIN))
+ 		return -EPERM;
+-	if (!drop && (n != 17 || buf[16] != '\n' || hex2bin(q, buf, sizeof(q))))
++	if (!drop && ((n != 17 && n != 25) || buf[n - 1] != '\n' || hex2bin(q, buf, n / 2)))
+ 		return -EINVAL;
+ 	spin_lock_irqsave(&radio_lock, flags);
+ 	mdev = handset;
+@@ -165,7 +165,7 @@
+ 		ipcr_clear(&radio_state);
+ 		rc = 0;
+ 	} else {
+-		rc = ipcr_request(&radio_state, q, wire);
++		rc = ipcr_request(&radio_state, q, n / 2, wire);
+ 		if (rc > 0) {
+ 			rc = transmit(mdev, wire, rc);
+ 			if (rc)
+@@ -182,7 +182,10 @@
+ 	__ATTR(link_status, 0400, link_status_show, NULL);
+ static struct driver_attribute driver_attr_query =
+ 	__ATTR(query, 0600, query_show, query_store);
++static struct driver_attribute driver_attr_configuration =
++	__ATTR(configuration, 0600, configuration_show, configuration_store);
+ static struct attribute *radio_attrs[] = {
++	&driver_attr_configuration.attr,
+ 	&driver_attr_link_status.attr, &driver_attr_query.attr, NULL
+ };
+ ATTRIBUTE_GROUPS(radio);
+@@ -248,6 +251,7 @@
+ 	live = false;
+ 	handset = NULL;
+ 	memzero_explicit(&radio_state, sizeof(radio_state));
++	memzero_explicit(&files, sizeof(files));
+ 	spin_unlock_irqrestore(&radio_lock, flags);
+ }
+ 

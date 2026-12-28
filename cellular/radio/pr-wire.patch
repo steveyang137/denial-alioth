@@ -1,0 +1,97 @@
+--- a/ipcr-wire.h
++++ b/ipcr-wire.h
+@@ -29,6 +29,8 @@
+ 	u32 count, node, ports[SERVICES], pending[SERVICES];
+ 	u32 hellos, announcements, requests, responses, ignored;
+ 	bool selected, active, empty, online, scanned;
++	bool attempted, physical, clear, blocked;
++	u32 stage, samples;
+ 	u16 txn, message;
+ 	u32 index, length;
+ 	u8 reply[REPLY_MAX];
+@@ -243,20 +245,33 @@
+ 
+ static void ipcr_clear(struct ipcr_session *s)
+ {
++	if (s->active && s->index != NAS) {
++		if (s->message == 0x2e)
++			s->blocked = true;
++		s->stage = s->samples = 0;
++		s->clear = false;
++	}
+ 	s->active = false;
+ 	s->length = 0;
+ 	memzero_explicit(s->reply, sizeof(s->reply));
+ }
+ 
+-/* Only six fixed zero-TLV queries. No raw transmit or service selection. */
+-static int ipcr_request(struct ipcr_session *s, const u8 *q, u8 *out)
+-{
+-	int k = ipcr_index(q[0]), len;
+-	u16 txn = get_unaligned_le16(q + 2), msg = get_unaligned_le16(q + 4);
+-
+-	if (q[1] || q[6] || q[7] || !txn || txn <= s->txn ||
+-	    !((k == UIM && msg == 0x2f) || (k == DMS && msg == 0x2d) ||
+-	      (k == NAS && (msg == 0x20 || msg == 0x21 || msg == 0x24 || msg == 0x4f))))
++#include "pr-gates.h"
++
++/* Two further messages, with a fixed normal-operation value and two
++ * independent empty tray indications required for the mode change.
++ */
++static int ipcr_request(struct ipcr_session *s, const u8 *q, u32 n, u8 *out)
++{
++	int k, len;
++	u16 txn, msg;
++
++	if (n != 8 && n != 12)
++		return -EINVAL;
++	k = ipcr_index(q[0]);
++	txn = get_unaligned_le16(q + 2);
++	msg = get_unaligned_le16(q + 4);
++	if (q[1] || !txn || txn <= s->txn || !pr_valid_query(k, q, n, msg))
+ 		return -EINVAL;
+ 	if (s->active)
+ 		return -EBUSY;
+@@ -267,24 +282,23 @@
+ 	}
+ 	if (s->requests >= 24 || s->pending[k] >= 10)
+ 		return -EDQUOT;
++	if (msg == 0x2e && (!pr_can_request(s) || s->online || s->attempted || s->scanned))
++		return -EPERM;
+ 	if (msg == 0x21) {
+-		if (!s->empty || !s->online || s->scanned)
++		if (!pr_can_request(s) || !s->online || s->scanned)
+ 			return -EPERM;
+ 		s->scanned = true;
+ 	}
+-	if (k == UIM)
+-		s->empty = false;
+-	if (k == DMS)
+-		s->online = false;
+ 	ipcr_clear(s);
++	pr_before(s, k, msg);
+ 	s->active = true;
+ 	s->requests++;
+ 	s->index = k;
+ 	s->txn = txn;
+ 	s->message = msg;
+ 	len = ipcr_packet(out, QRTR_TYPE_DATA, LOCAL_PORT + k, s->node,
+-			  s->ports[k], ++s->pending[k] == 5, 7);
+-	memcpy(out + 32, q + 1, 7);
++			  s->ports[k], ++s->pending[k] == 5, n - 1);
++	memcpy(out + 32, q + 1, n - 1);
+ 	return len;
+ }
+ 
+@@ -340,10 +354,7 @@
+ 	    get_unaligned_le16(b + 1) == s->txn && get_unaligned_le16(b + 3) == s->message) {
+ 		if (get_unaligned_le16(b + 5) != p.size - 7 || p.size > sizeof(s->reply))
+ 			return -EMSGSIZE;
+-		if (k == UIM)
+-			s->empty = ipcr_prereq(b, p.size, true);
+-		if (k == DMS)
+-			s->online = ipcr_prereq(b, p.size, false);
++		pr_after(s, b, p.size);
+ 		memcpy(s->reply, b, p.size);
+ 		s->length = p.size;
+ 		s->responses++;

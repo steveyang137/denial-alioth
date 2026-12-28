@@ -1,0 +1,87 @@
+Subject: [PATCH] bus: mhi: host: keep PCI health monitoring paired with PM
+
+An unsuccessful system suspend does not get a resume callback. Undo the
+runtime PM disable and restore the health timer if M3 was refused. A
+controller started asynchronously before AMSS also needs its PCI health
+check back after system resume, even though no M3 transition was needed.
+
+Wait for the timer callback before draining work at suspend, then disarm
+the timer again in case a running recovery rearmed it. On permanent
+removal, prevent an already-running recovery from rearming the timer.
+
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -1589,7 +1589,7 @@
+ 	pci_disable_sriov(pdev);
+ 
+ 	if (!pdev->is_virtfn)
+-		timer_delete_sync(&mhi_pdev->health_check_timer);
++		timer_shutdown_sync(&mhi_pdev->health_check_timer);
+ 	cancel_work_sync(&mhi_pdev->recovery_work);
+ 
+ 	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+@@ -1733,10 +1733,14 @@
+ 		return 0;
+ 
+ 	if (!pdev->is_virtfn)
+-		timer_delete(&mhi_pdev->health_check_timer);
++		timer_delete_sync(&mhi_pdev->health_check_timer);
+ 
+ 	cancel_work_sync(&mhi_pdev->recovery_work);
+ 
++	/* A running recovery may have rearmed the timer during drain. */
++	if (!pdev->is_virtfn)
++		timer_delete_sync(&mhi_pdev->health_check_timer);
++
+ 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+ 			mhi_cntrl->ee != MHI_EE_AMSS)
+ 		goto pci_suspend; /* Nothing to do at MHI level */
+@@ -1746,6 +1750,9 @@
+ 	if (err) {
+ 		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
+ 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
++		if (!pdev->is_virtfn)
++			mod_timer(&mhi_pdev->health_check_timer,
++				  jiffies + HEALTH_CHECK_PERIOD);
+ 		return -EBUSY;
+ 	}
+ 
+@@ -1773,9 +1780,10 @@
+ 	pci_set_master(pdev);
+ 	pci_wake_from_d3(pdev, false);
+ 
+-	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
+-			mhi_cntrl->ee != MHI_EE_AMSS)
+-		return 0; /* Nothing to do at MHI level */
++	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status))
++		return 0;
++	if (mhi_cntrl->ee != MHI_EE_AMSS)
++		goto resume_health;
+ 
+ 	/* Exit M3, transition to M0 state */
+ 	err = mhi_pm_resume(mhi_cntrl);
+@@ -1784,7 +1792,7 @@
+ 		goto err_recovery;
+ 	}
+ 
+-	/* Resume health check */
++resume_health:
+ 	if (!pdev->is_virtfn)
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ 
+@@ -1807,8 +1815,14 @@
+ 
+ static int  __maybe_unused mhi_pci_suspend(struct device *dev)
+ {
++	int ret;
++
+ 	pm_runtime_disable(dev);
+-	return mhi_pci_runtime_suspend(dev);
++	ret = mhi_pci_runtime_suspend(dev);
++	if (ret)
++		pm_runtime_enable(dev);
++
++	return ret;
+ }
+ 
+ static int __maybe_unused mhi_pci_resume(struct device *dev)

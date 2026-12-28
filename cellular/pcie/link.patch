@@ -1,0 +1,42 @@
+Subject: PCI/ASPM: honour the alioth X55M port's aspm-no-l0s in Linux 7.2
+
+The Android RC2 has qcom,no-l0s-supported. Follow the alioth Perpetua
+port's aspm-no-l0s placement. Linux 7.2 enables DT L0s by default.
+Omit it from the supported mask and the saved controls before restoring
+either side, retaining L1, L1SS and the unmarked WLAN link. Applied on
+top of the DT part of alioth-cellular.patch, outside kernel/series.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts
+@@ -1437,8 +1437,10 @@
+ 
+ 	status = "okay";
+ 
+ 	pcie@0 {
++		aspm-no-l0s;
++
+ 		alioth_sdx55m: wwan@0 {
+ 			compatible = "pci17cb,0306";
+ 			reg = <0x10000 0x0 0x0 0x0 0x0>;
+ 			qcom,flashless;
+diff --git a/drivers/pci/pcie/aspm.c b/drivers/pci/pcie/aspm.c
+--- a/drivers/pci/pcie/aspm.c
++++ b/drivers/pci/pcie/aspm.c
+@@ -906,10 +906,15 @@
+ 	 * Note that we must not enable L0s in either direction on a
+ 	 * given link unless components on both sides of the link each
+ 	 * support L0s.
+ 	 */
+-	if (parent->aspm_l0s_support && child->aspm_l0s_support)
++	if (of_property_read_bool(parent->dev.of_node, "aspm-no-l0s")) {
++		/* Keep L0s off when restoring firmware settings on both ends. */
++		parent_lnkctl &= ~PCI_EXP_LNKCTL_ASPM_L0S;
++		child_lnkctl &= ~PCI_EXP_LNKCTL_ASPM_L0S;
++	} else if (parent->aspm_l0s_support && child->aspm_l0s_support) {
+ 		link->aspm_support |= PCIE_LINK_STATE_L0S;
++	}
+ 
+ 	if (child_lnkctl & PCI_EXP_LNKCTL_ASPM_L0S)
+ 		link->aspm_enabled |= PCIE_LINK_STATE_L0S_UP;
+ 	if (parent_lnkctl & PCI_EXP_LNKCTL_ASPM_L0S)

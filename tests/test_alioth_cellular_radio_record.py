@@ -1,0 +1,176 @@
+"""Compare the K40 RAM trials using only their redacted summaries."""
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RADIO = ROOT / "cellular/radio"
+FIXTURES = ROOT / "tests/fixtures"
+LIBRARIES = {
+    "radio": ("bundle.py", "radio_library"),
+    "radio-pr": ("bundle_pr.py", "pr_library"),
+    "radio-iid3": ("bundle_iid3.py", "iid3_library"),
+}
+RECORDS = {
+    name: json.loads((FIXTURES / f"k40-x55-{name}.json").read_text())
+    for name in LIBRARIES
+}
+
+
+def phases(record, phase):
+    return [row for row in record["reports"] if row["phase"] == phase]
+
+
+class RadioRecords(unittest.TestCase):
+    def test_precise_library_and_release_inputs(self):
+        locks = {name: sha for sha, name in (line.split() for line in
+                 (ROOT / "metadata/alioth-candidates.sha256").read_text().splitlines())}
+        start = json.loads((FIXTURES / "k40-x55-start.json").read_text())
+        for name, record in RECORDS.items():
+            filename, function = LIBRARIES[name]
+            library = runpy.run_path(str(RADIO / filename))
+            code = library[function]()
+            phone = {}
+            exec(compile(code, name, "exec"), phone)
+            self.assertEqual(hashlib.sha256(code.encode()).hexdigest(), record["trial_library_sha256"])
+            self.assertEqual(phone["BOOT_SUM"], record["boot_b_before_and_after_sha256"])
+            self.assertEqual(phone["OEM_SET"], record["oem_set_sha256"])
+            self.assertEqual(phone["RADIO_MODULES"], record["modules_sha256"])
+            self.assertEqual(record["ram_image_sha256"], start["ram_image_sha256"])
+            for module, digest in record["modules_sha256"].items():
+                self.assertEqual(locks[f"out/alioth-x55-{name}-v1/{module}"], digest)
+            if name != "radio":
+                self.assertEqual(record["pr_set_sha256"], phone["PR_SET_SHA256"])
+                checked, = phases(record, "pr_verified")
+                self.assertEqual((checked["files"], checked["total_bytes"]),
+                                 (phone["PR_COUNT"], phone["PR_BYTES"]))
+
+    def test_each_boot_and_return_to_daily(self):
+        for record in RECORDS.values():
+            rows = record["reports"]
+            self.assertTrue(record["slot_b"] and record["sim_removed_by_owner"])
+            self.assertFalse(record["network_channels"] or record["system_qrtr"])
+            self.assertEqual([r["utc"] for r in rows], sorted(r["utc"] for r in rows))
+            self.assertLess(rows[0]["utc"], record["ram_boot_utc"])
+            self.assertLess(record["ram_boot_utc"], rows[1]["utc"])
+            expected = ["before", "modules_in_ram", "gates", "sealed", "opt_in", "probe",
+                        "mission", "skipped", "finished", "clean", "return", "daily"]
+            self.assertEqual([r["phase"] for r in rows if r["phase"] in expected], expected)
+            self.assertTrue(rows[0]["recovery"] and rows[0]["OEM_verified"])
+            sealed, = phases(record, "sealed")
+            self.assertEqual((sealed["oem_count"], sealed["private_count"]), (13, 4))
+            self.assertTrue(rows[-2]["path_restored"] and rows[-2]["ram_removed"])
+            for field in ("recovery", "pcie2_disabled", "slot_b", "no_ipcr"):
+                self.assertIs(rows[-1][field], True)
+            for row in rows:
+                if "charge" in row:
+                    self.assertTrue(row["usb"] and 40 <= row["charge"] <= 100)
+                    self.assertTrue(50 <= row["temp_decic"] < 400)
+
+    def test_queries_follow_both_mission_and_service_discovery(self):
+        for name, record in RECORDS.items():
+            mission, = phases(record, "mission")
+            self.assertTrue(mission["runtime_bound"] and mission["ipcr_bound"])
+            self.assertEqual(mission["events"], ["sbl", "amss"])
+            self.assertEqual((mission["cached"], mission["driver"]), ("amss", "amss"))
+            self.assertEqual(mission["ended"], mission["requested"])
+            self.assertEqual(mission["ended"], [6, 8, 16, 17, 20, 23, 25, 29, 33, 34, 40, 41])
+            self.assertGreaterEqual(mission["stable_ms"], 2000)
+            services = phases(record, "ipcr")
+            ready = next(r for r in services if r["services"] == 7 and r["target"] == 1)
+            self.assertEqual(ready["ms"], {"radio": 34633, "radio-pr": 34597, "radio-iid3": 3650}[name])
+            self.assertEqual((ready["sent"], ready["hello"], ready["announcements"]), (0, 2, 61))
+            first = phases(record, "card")[0]["ms"]
+            self.assertLess(mission["ms"], first)
+            self.assertGreaterEqual(first - ready["ms"], 1000)
+            # With raw IID 3, the services appeared before the stability timer expired.
+            self.assertEqual(mission["ms"] > ready["ms"], name == "radio-iid3")
+
+    def test_transactions_have_replies_even_when_information_is_unavailable(self):
+        for name, record in RECORDS.items():
+            queries = [r for r in record["reports"] if "txn" in r]
+            expected = {"card": 5, "mode": 5, "serving": 2, "signal": 2, "strength": 2}
+            if name != "radio":
+                expected["physical"] = 5
+            self.assertEqual(Counter(r["phase"] for r in queries), expected)
+            self.assertEqual([q["txn"] for q in queries], list(range(1, len(queries) + 1)))
+            end, = phases(record, "finished")
+            for last in (end, phases(record, "ipcr")[-1]):
+                self.assertEqual((last["sent"], last["answers"]), (len(queries), len(queries)))
+            for q in queries:
+                if q["phase"] == "signal":
+                    self.assertEqual((q["result"], q["error"]), ("qmi_error", 74))
+                else:
+                    self.assertEqual(q["result"], "ok")
+            for q in phases(record, "mode"):
+                self.assertEqual(q["mode"], "offline")
+                self.assertFalse({"hardware_restricted", "offline_reason", "reason_bits_set"} & q.keys())
+            for q in phases(record, "serving"):
+                self.assertEqual((q["registration"], q["radios"]), ("not_registered", "none"))
+            for q in phases(record, "strength"):
+                self.assertEqual(q["readings"], 0)
+            self.assertFalse(end["received_power"])
+
+    def test_physical_and_logical_slot_observations_are_independent(self):
+        for name, record in RECORDS.items():
+            for number, q in enumerate(phases(record, "card")):
+                unknown = name == "radio-iid3" and number == 0
+                state = "unknown" if unknown else "error"
+                self.assertEqual((q["reported"], q["card0"], q["card1"]), (2, state, state))
+                reason = None if unknown or name == "radio" else "no_atr"
+                self.assertEqual((q.get("card0_reason"), q.get("card1_reason")), (reason, reason))
+            for number, q in enumerate(phases(record, "physical")):
+                state = "unknown" if name == "radio-iid3" and number == 0 else "absent"
+                self.assertEqual((q["reported"], q["card0"], q["card1"]), (2, state, state))
+            skipped, = phases(record, "skipped")
+            self.assertEqual((skipped["kind"], skipped["reason"]), ("scan", "unconfirmed_empty"))
+            end, = phases(record, "finished")
+            self.assertFalse(end["empty_confirmed"] or end["scan_sent"] or end.get("enable_sent"))
+            self.assertFalse(phases(record, "scan") or phases(record, "enable"))
+
+    def test_verifying_files_does_not_mean_delivering_them(self):
+        record = RECORDS["radio-pr"]
+        self.assertTrue(record["reports"][0]["pr_verified"])
+        self.assertEqual(len(phases(record, "pr_verified")), 1)
+        final, = phases(record, "pr_final")
+        for field in ("active", "rrq", "pr_opened", "data_packets", "data_bytes", "completed",
+                      "expired", "invalid", "denied", "replayed", "missing", "cancelled", "stat_done"):
+            self.assertEqual(final[field], 0)
+
+    def test_wire_instance_is_the_only_change_to_the_experiment(self):
+        old, new = RECORDS["radio-pr"], RECORDS["radio-iid3"]
+        for key in old.keys() - {"ram_boot_utc", "modules_sha256", "trial_library_sha256", "reports"}:
+            self.assertEqual(old[key], new[key])
+        a, b = old["modules_sha256"], new["modules_sha256"]
+        self.assertEqual([key for key in a if a[key] != b[key]], ["alioth_ipcr.ko"])
+        builder = runpy.run_path(str(RADIO / "bundle_iid3.py"))
+        self.assertEqual(builder["iid3_library"]().replace(b["alioth_ipcr.ko"], a["alioth_ipcr.ko"]),
+                         builder["PR"]["pr_library"]())
+
+    def test_raw_instance_refused_writes_with_no_reads(self):
+        record = RECORDS["radio-iid3"]
+        counts = phases(record, "pr")
+        self.assertEqual([r["denied"] for r in counts], [0, 1, 14, 15])
+        final, = phases(record, "pr_final")
+        self.assertEqual(final["denied"], 15)
+        for field in ("rrq", "pr_opened", "data_packets", "data_bytes", "completed", "active",
+                      "expired", "invalid", "replayed", "missing", "cancelled", "stat_done"):
+            self.assertEqual(final[field], 0)
+        # Denials can include disallowed RRQ paths, but those also increment
+        # rrq. Replay WRQ only, without any filenames or data from the phone.
+        api = runpy.run_path(str(RADIO / "pr_service.py"))
+        service = api["PrService"](None, {})
+        for i in range(15):
+            error, release = service.handle(1, b"\0\2example\0octet\0", i)
+            self.assertEqual((error[:4], release), (b"\0\5\0\2", b""))
+        self.assertEqual(service.summary(), {k: v for k, v in final.items()
+                                             if k not in {"utc", "phase", "ms"}})
+        service.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

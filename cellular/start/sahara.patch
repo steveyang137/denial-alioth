@@ -1,0 +1,326 @@
+--- a/alioth_sahara.c
++++ b/alioth_sahara.c
+@@ -6,10 +6,12 @@
+  * (see docs/CELLULAR.zh-CN.md). One DMA buffer, one request at a time.
+  * No debug interface, raw partitions, persistent EFS writes or crash dumps.
+  */
++#include <linux/atomic.h>
+ #include <linux/device.h>
+ #include <linux/firmware.h>
+ #include <linux/mhi.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/sizes.h>
+ #include <linux/unaligned.h>
+@@ -22,10 +24,59 @@
+ enum sahara_command {
+ 	HELLO = 1, HELLO_RESP, READ_DATA, END_IMAGE, DONE, DONE_RESP,
+ 	RESET, RESET_RESP, MEMORY_DEBUG, MEMORY_READ, CMD_READY, SWITCH_MODE,
+-	MEMORY_DEBUG64 = 0x10, MEMORY_READ64,
+-};
+-
+-enum sahara_state { IDLE, COMMAND, IMAGE, SYNC, TABLE, PAYLOAD, WAIT_DONE, WAIT_RESET };
++	MEMORY_DEBUG64 = 0x10, MEMORY_READ64, READ_DATA64 = 0x12,
++};
++
++enum sahara_state {
++	IDLE, COMMAND, IMAGE, SYNC, TABLE, PAYLOAD, WAIT_DONE, WAIT_RESET, FINISHED,
++};
++
++/* SBL channels disappear on transition to AMSS. Keep only the first error,
++ * channel counts and bounded image IDs for the lifetime of this driver.
++ * All writers run in probe or workqueue context.
++ */
++static DEFINE_MUTEX(boot_lock);
++static struct {
++	u64 requested;
++	u64 ended;
++	u32 sbl;
++	u32 amss;
++	u32 last;
++	u32 unknown;
++	bool claimed[2];
++	const char *error;
++} boot;
++
++static int sahara_fail(int ret, const char *error)
++{
++	mutex_lock(&boot_lock);
++	if (!boot.error)
++		boot.error = error;
++	mutex_unlock(&boot_lock);
++	return ret;
++}
++
++static ssize_t boot_status_show(struct device_driver *driver, char *buf)
++{
++	ssize_t n;
++
++	mutex_lock(&boot_lock);
++	n = sysfs_emit(buf, "sbl=%u amss=%u requested=%016llx ended=%016llx "
++		       "last=%u unknown=%u error=%s\n",
++		       boot.sbl, boot.amss, boot.requested, boot.ended,
++		       boot.last, boot.unknown, boot.error ?: "none");
++	mutex_unlock(&boot_lock);
++	return n;
++}
++
++static struct driver_attribute driver_attr_boot_status =
++	__ATTR(boot_status, 0400, boot_status_show, NULL);
++
++static struct attribute *sahara_attrs[] = {
++	&driver_attr_boot_status.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(sahara);
+ 
+ static const char * const images[] = {
+ 	[6]  = "qcom/sdx55m/apps.mbn",
+@@ -64,7 +115,7 @@
+ 	const struct firmware *fw;
+ 	u32 image;
+ 	size_t offset;
+-	u32 left;
++	size_t left;
+ 	bool wide;
+ 	u32 expected;
+ 	u32 index;
+@@ -90,7 +141,7 @@
+ 
+ static int image_chunk(struct alioth_sahara *s)
+ {
+-	u32 count = min(s->left, SAHARA_MTU);
++	u32 count = min_t(size_t, s->left, SAHARA_MTU);
+ 
+ 	memcpy(s->buf, s->fw->data + s->offset, count);
+ 	s->offset += count;
+@@ -98,24 +149,38 @@
+ 	return count;
+ }
+ 
+-static int read_image(struct alioth_sahara *s)
+-{
+-	u32 id = get_unaligned_le32(s->buf + 8);
+-	u32 off = get_unaligned_le32(s->buf + 12);
+-	u32 len = get_unaligned_le32(s->buf + 16);
+-
+-	if (!len || id >= ARRAY_SIZE(images) || !images[id] ||
+-	    (s->fw && s->image != id))
+-		return -EINVAL;
++static int read_image(struct alioth_sahara *s, bool wide)
++{
++	const u8 *p = s->buf;
++	u64 id = wide ? get_unaligned_le64(p + 8) : get_unaligned_le32(p + 8);
++	u64 off = wide ? get_unaligned_le64(p + 16) : get_unaligned_le32(p + 12);
++	u64 len = wide ? get_unaligned_le64(p + 24) : get_unaligned_le32(p + 16);
++
++	if (id >= ARRAY_SIZE(images) || !images[id]) {
++		mutex_lock(&boot_lock);
++		boot.unknown = id < 64 ? id : 0;
++		mutex_unlock(&boot_lock);
++		return sahara_fail(-EINVAL, "image_id");
++	}
++	if (!len)
++		return sahara_fail(-EINVAL, "range");
++	if (s->fw && s->image != id)
++		return sahara_fail(-EINVAL, "image_id");
+ 
+ 	if (!s->fw) {
++		mutex_lock(&boot_lock);
++		boot.requested |= BIT_ULL(id);
++		boot.last = id;
++		mutex_unlock(&boot_lock);
+ 		if (request_firmware_direct(&s->fw, images[id], &s->mdev->dev)) {
+ 			/* End the Sahara exchange. Never fall back to a partition. */
++			sahara_fail(-ENOENT, "missing");
+ 			s->state = WAIT_RESET;
+ 			return header(s->buf, RESET, 8);
+ 		}
+ 		s->image = id;
+ 	}
++	/* Bounds against size_t are checked while both wire fields are u64. */
+ 	if (off >= s->fw->size || len > s->fw->size - off)
+ 		return -ERANGE;
+ 	s->offset = off;
+@@ -231,13 +296,19 @@
+ 		s->state = IDLE;
+ 		return header(p, SWITCH_MODE, 12);
+ 	case READ_DATA:
+-		if (s->state != IMAGE || s->count != 20)
+-			return -EPROTO;
+-		return read_image(s);
++	case READ_DATA64:
++		if (s->state != IMAGE || s->count != (cmd == READ_DATA64 ? 32 : 20))
++			return -EPROTO;
++		return read_image(s, cmd == READ_DATA64);
+ 	case END_IMAGE:
+ 		if (s->state != IMAGE || s->count != 16 || !s->fw ||
+-		    s->image != get_unaligned_le32(p + 8) || get_unaligned_le32(p + 12))
+-			return -EPROTO;
++		    s->image != get_unaligned_le32(p + 8))
++			return -EPROTO;
++		if (get_unaligned_le32(p + 12))
++			return sahara_fail(-EPROTO, "end_image");
++		mutex_lock(&boot_lock);
++		boot.ended |= BIT_ULL(s->image);
++		mutex_unlock(&boot_lock);
+ 		put_image(s);
+ 		s->state = WAIT_DONE;
+ 		return header(p, DONE, 8);
+@@ -256,11 +327,18 @@
+ 		s->state = TABLE;
+ 		return sync_read(s, base, size);
+ 	case DONE_RESP:
++		if (s->state != WAIT_DONE || s->count != 12)
++			return -EPROTO;
++		mode = get_unaligned_le32(p + 8);
++		if (mode > 1)
++			return -EPROTO;
++		/* PENDING starts a new HELLO. COMPLETE ends SBL transfers. */
++		s->state = mode ? FINISHED : IDLE;
++		return 0;
+ 	case RESET_RESP:
+-		if (s->state != (cmd == DONE_RESP ? WAIT_DONE : WAIT_RESET) ||
+-		    s->count != (cmd == DONE_RESP ? 12 : 8))
+-			return -EPROTO;
+-		s->state = IDLE;
++		if (s->state != WAIT_RESET || s->count != 8)
++			return -EPROTO;
++		s->state = s->sync ? IDLE : FINISHED;
+ 		if (s->sync)
+ 			pm_relax(&s->mdev->dev);
+ 		return 0;
+@@ -269,21 +347,39 @@
+ 	}
+ }
+ 
++static atomic_t boot_aborted = ATOMIC_INIT(0);
++
+ static void sahara_work(struct work_struct *work)
+ {
+ 	struct alioth_sahara *s = container_of(work, struct alioth_sahara, work);
+ 	int ret;
+ 
+-	if (s->status)
++	if (atomic_read(&boot_aborted))
+ 		goto stop;
++	if (s->status) {
++		if (s->status != -ENOTCONN)
++			sahara_fail(s->status, "transfer");
++		goto stop;
++	}
+ 	ret = next_packet(s);
+-	if (ret < 0)
++	if (ret < 0) {
++		sahara_fail(ret, ret == -ERANGE ? "range" : "protocol");
+ 		goto stop;
++	}
++	if (!ret) {
++		memzero_explicit(s->buf, SAHARA_MTU);
++		if (s->state == FINISHED)
++			return;
++	}
++	/* next_packet() may have waited for firmware while PCI stopped. */
++	if (atomic_read(&boot_aborted))
++		goto stop;
++	ret = mhi_queue_buf(s->mdev, ret ? DMA_TO_DEVICE : DMA_FROM_DEVICE,
++			    s->buf, ret ? (size_t)ret : SAHARA_MTU, MHI_EOT);
+ 	if (!ret)
+-		memzero_explicit(s->buf, SAHARA_MTU);
+-	if (!mhi_queue_buf(s->mdev, ret ? DMA_TO_DEVICE : DMA_FROM_DEVICE,
+-			   s->buf, ret ? (size_t)ret : SAHARA_MTU, MHI_EOT))
+ 		return;
++	if (ret != -ENOTCONN)
++		sahara_fail(ret, "queue");
+ stop:
+ 	put_image(s);
+ 	memzero_explicit(s->buf, SAHARA_MTU);
+@@ -292,13 +388,23 @@
+ 		dev_warn_ratelimited(&s->mdev->dev, "Sahara exchange stopped\n");
+ }
+ 
++/* May be called by the controller from an atomic MHI error callback. */
++void alioth_sahara_abort(void);
++
++void alioth_sahara_abort(void)
++{
++	atomic_set(&boot_aborted, 1);
++}
++EXPORT_SYMBOL_GPL(alioth_sahara_abort);
++
+ static void complete_packet(struct mhi_device *mdev, struct mhi_result *r)
+ {
+ 	struct alioth_sahara *s = dev_get_drvdata(&mdev->dev);
+ 
+ 	if (s->sync && !r->transaction_status && r->dir == DMA_FROM_DEVICE)
+ 		pm_wakeup_event(&mdev->dev, 1000);
+-	s->tx = r->dir == DMA_TO_DEVICE;
++	/* On disconnect MHI supplies status and length only. */
++	s->tx = !r->transaction_status && r->dir == DMA_TO_DEVICE;
+ 	s->status = r->transaction_status;
+ 	s->count = r->bytes_xferd;
+ 	schedule_work(&s->work);
+@@ -307,24 +413,49 @@
+ static int sahara_probe(struct mhi_device *mdev, const struct mhi_device_id *id)
+ {
+ 	struct alioth_sahara *s;
++	bool sync = id->driver_data;
+ 	int ret;
+ 
+ 	if (!mdev->mhi_cntrl->name || strcmp(mdev->mhi_cntrl->name, "qcom-sdx55m-alioth"))
+ 		return -ENODEV;
++
++	/* Each channel gets one attempt, including a failed prepare. */
++	mutex_lock(&boot_lock);
++	if (atomic_read(&boot_aborted) || boot.error || boot.claimed[sync] ||
++	    (sync && !boot.sbl)) {
++		mutex_unlock(&boot_lock);
++		return -ENODEV;
++	}
++	boot.claimed[sync] = true;
++	mutex_unlock(&boot_lock);
++
+ 	s = devm_kzalloc(&mdev->dev, sizeof(*s), GFP_KERNEL);
+ 	if (!s)
+-		return -ENOMEM;
++		return sahara_fail(-ENOMEM, "probe");
+ 	s->buf = devm_kzalloc(&mdev->dev, SAHARA_MTU, GFP_KERNEL);
+ 	if (!s->buf)
+-		return -ENOMEM;
+-	s->sync = id->driver_data;
++		return sahara_fail(-ENOMEM, "probe");
++	s->sync = sync;
+ 	s->mdev = mdev;
+ 	INIT_WORK(&s->work, sahara_work);
+ 	dev_set_drvdata(&mdev->dev, s);
++	if (atomic_read(&boot_aborted))
++		return -ESHUTDOWN;
+ 	ret = mhi_prepare_for_transfer(mdev);
+ 	if (ret)
+-		return ret;
+-	return mhi_queue_buf(mdev, DMA_FROM_DEVICE, s->buf, SAHARA_MTU, MHI_EOT);
++		return sahara_fail(ret, "probe");
++	if (atomic_read(&boot_aborted))
++		return -ESHUTDOWN;
++	ret = mhi_queue_buf(mdev, DMA_FROM_DEVICE, s->buf, SAHARA_MTU, MHI_EOT);
++	if (ret)
++		return sahara_fail(ret, "queue");
++	mutex_lock(&boot_lock);
++	if (s->sync)
++		boot.amss++;
++	else
++		boot.sbl++;
++	mutex_unlock(&boot_lock);
++	return 0;
+ }
+ 
+ static void sahara_remove(struct mhi_device *mdev)
+@@ -352,6 +483,7 @@
+ 	.ul_xfer_cb = complete_packet,
+ 	.dl_xfer_cb = complete_packet,
+ 	.driver.name = "alioth_sahara",
++	.driver.groups = sahara_groups,
+ };
+ module_mhi_driver(alioth_sahara_driver);
+ 

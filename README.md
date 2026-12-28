@@ -1,0 +1,39 @@
+# Denial · Redmi K40 (alioth) / X55M
+
+国行 Redmi K40 在 Arch Linux ARM、Denial Mobile 和 Linux 7.2.0 下的外置基带适配记录。这里提供驱动源码、构建方法、合成回放和脱敏的真机观测。日用系统没有启用移动网络。
+
+## 截至 2026-12-28 的实测
+
+| 项目 | 结果 |
+| --- | --- |
+| [PCIe2](docs/X55_PCIE.zh-CN.md) | 在同一次启动中两次读到外置 X55M，主号 `17cb:0306`，子系统 `17cb:010c` |
+| [原厂固件启动](docs/X55_START.zh-CN.md) | 通过 BHI、Sahara，首次在 2.537 秒确认 AMSS。之后三轮无卡启动也都进入 AMSS |
+| [控制通道](docs/X55_RADIO.zh-CN.md) | 三轮共 58 次 QMI 查询均有对应回复。服务 4096 的公告字由 `0x301` 改成 `0x003` 后，三项控制服务到齐的时间由 34.597 秒缩短至 3.650 秒 |
+| SIM | 物理卡槽共采样 10 组，9 组双空、1 组未知。逻辑接口仍报未收到复位应答。没有测试用 SIM，插卡识别尚未验收 |
+| 信号和搜网 | 基带报告 `offline`，没有有效 dBm 读数。未发出开启无线电或搜网请求，无法判断覆盖情况 |
+| 日用恢复 | 每轮都已回到 B 槽，校验原启动镜像范围和 initramfs。PCIe2 关闭，临时目录和模块已清除 |
+
+所有实测均使用临时内存启动。没有刷写分区、切槽、写回 EFS 或校准数据。原厂文件服务拒绝了全部 15 次写请求。尚未验证注册、移动数据、通话、短信、长期功耗或休眠恢复。
+
+## 本地复核
+
+在 Linux 上安装 Python 3.11 或更新版本、支持 GNU C11 的 `cc`、Linux 用户空间头文件（含 `linux/qrtr.h`）和 GNU patch。临时目录需可执行编译得到的测试程序。在仓库根目录运行以下命令，无需管理员权限、手机、网络、固件或预先构建的内核。
+
+```sh
+python3 -IB scripts/test-alioth-x55-source.py
+```
+
+该入口在干净目录中通过了 **154 项测试**。加 `-v` 查看各项结果。仅核对三次无卡记录可运行 `python3 -IB tests/test_alioth_cellular_radio_record.py -v`。它会对照试验程序和模块摘要、事务数量、空槽判据、文件请求计数和重启后的检查结果。
+
+## 阅读源码
+
+- [板级连接与枚举](cellular/pcie)和[临时镜像](cellular/boot)限定试验机型及模块加载条件。
+- [原厂文件映射](docs/STOCK_MODEM.zh-CN.md)、[只读校验和临时存储](cellular/firmware)及[启动专用驱动](cellular/start)对应本机固件启动。
+- [QMI 编解码](cellular/radio/QMI.zh-CN.md)、[逻辑卡与物理槽判据](cellular/radio/REASONS.zh-CN.md)、[原厂配置目录](cellular/radio/PR_FILES.zh-CN.md)及[只读文件服务](cellular/radio/PR_SERVICE.zh-CN.md)对应无卡试验。
+- [最后一轮的构建脚本](cellular/radio/build_iid3.py)以保留的上一版驱动为基准，只改服务公告字段。[脱敏记录](tests/fixtures)保留各轮的独立结果。
+
+## 公开范围
+
+这是蜂窝适配的源码快照。完整工作区的构建和 ARM64 虚拟机命令依赖指定版本的工具链、内核树、日用镜像、系统底包和原厂参考件。仓库中[七组构建产物的摘要](metadata/alioth-candidates.sha256)用于核对已有产物。单独运行完整测试发现命令会选中依赖这些输入的项目，普通检出请使用上面的源码测试入口。
+
+仓库不附带镜像、固件、内核模块二进制文件、设备专属数据、原始通信记录、登录信息或远程操作脚本。不要复用其他设备的 EFS、DDR 或射频校准数据。各源文件和上游补丁保留原有许可及署名。

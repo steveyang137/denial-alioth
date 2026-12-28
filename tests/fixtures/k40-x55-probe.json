@@ -1,0 +1,58 @@
+{
+  "ram_boot_utc": "2026-12-27T18:24:55Z",
+  "boot_b_before_sha256": "2a4562e5d2f757392973bdedcfde4bdc640340eac61555d2d88edd0c613812c6",
+  "ram_image_sha256": "09f776f1636792b3cc5e672919882865bb2372e3160425c2e3c39a5a73360e77",
+  "observations": [
+    {
+      "utc": "2026-12-27T18:25:29Z",
+      "phase": "trial",
+      "capacity": 88,
+      "temp_decic": 300,
+      "power": true,
+      "sink": true,
+      "slot_b": true,
+      "power4": false,
+      "probe": true,
+      "link": {
+        "stage": "x55_visible_unbound",
+        "root_port": true,
+        "endpoint": true,
+        "x55": true,
+        "subsystem_17cb_010c": true,
+        "of_node_matches": true,
+        "kernel_block": true,
+        "modules_absent": true,
+        "driver_bound": false
+      }
+    },
+    {
+      "utc": "2026-12-27T18:25:31Z",
+      "phase": "repeat",
+      "link": {
+        "stage": "x55_visible_unbound",
+        "root_port": true,
+        "endpoint": true,
+        "x55": true,
+        "subsystem_17cb_010c": true,
+        "of_node_matches": true,
+        "kernel_block": true,
+        "modules_absent": true,
+        "driver_bound": false
+      }
+    },
+    {
+      "utc": "2026-12-27T18:26:31Z",
+      "phase": "after",
+      "capacity": 88,
+      "temp_decic": 310,
+      "power": true,
+      "sink": true,
+      "slot_b": true,
+      "power4": true,
+      "probe": false,
+      "link": {
+        "stage": "pcie2_disabled"
+      }
+    }
+  ]
+}

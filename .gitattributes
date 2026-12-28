@@ -1,0 +1,3 @@
+# Whitespace in unified diff context is part of the patch.
+*.patch -whitespace
+* text=auto eol=lf

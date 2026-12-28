@@ -1,0 +1,317 @@
+Subject: Input: ft8756 - bound SPI transfers and propagate read errors
+
+The original read sends a 71-byte point report transfer from a four-byte
+TX buffer. Both paths allocate managed buffers on every request and
+retain them until device teardown.
+
+Allocate separate TX and RX buffers once at probe and reuse them under
+the regmap lock. Require room for a full report and clear the bytes sent
+while reading. Check completion length, status and a fresh CRC on each
+retry before copying data to the caller. Return chip ID transfer errors
+before consuming the result or attempting the fallback sequence.
+
+diff --git a/drivers/input/touchscreen/ft8756.c b/drivers/input/touchscreen/ft8756.c
+index a683343..84e85f9 100644
+--- a/drivers/input/touchscreen/ft8756.c
++++ b/drivers/input/touchscreen/ft8756.c
+@@ -64,6 +64,9 @@
+ 
+ /* Point data length */
+ #define POINT_DATA_LEN 62
++#define FT8756_DATA_OFFSET 7 /* Header and three dummy bytes */
++#define FT8756_CRC_LEN 2
++#define FT8756_FRAME_LEN (FT8756_DATA_OFFSET + POINT_DATA_LEN + FT8756_CRC_LEN)
+ 
+ static struct drm_panel_follower_funcs ft8756_panel_follower_funcs;
+ 
+@@ -76,6 +79,9 @@ struct ft8756_abs_object {
+ 
+ struct ft8756_ts {
+ 	struct regmap *regmap;
++	/* The regmap mutex serializes all accesses to the SPI buffers. */
++	u8 *tx;
++	u8 *rx;
+ 
+ 	struct input_dev *input;
+ 	struct regulator_bulk_data *supplies;
+@@ -90,134 +96,89 @@ struct ft8756_ts {
+ 	struct drm_panel_follower panel_follower;
+ };
+ 
+-/*
+- * this function is nearly direct copy from vendor source
+-*/
+-static int ft8756_spi_write(void *dev, const void *data, size_t len)
++static u16 ft8756_crc(const u8 *buf, size_t len)
+ {
+-	struct spi_device *spi = to_spi_device((struct device *)dev);
+-	int ret;
+-	u32 datalen = len - 1;
+-	u32 txlen = 0;
+-	u8 *txBuf = devm_kzalloc(dev, len + 9, GFP_KERNEL);
+-	if (!txBuf)
+-		return -ENOMEM;
+-	u8 *rxBuf = devm_kzalloc(dev, len + 9, GFP_KERNEL);
+-	if (!rxBuf)
+-		return -ENOMEM;
++	u16 crc = 0xffff;
++	int bit;
+ 
+-	txBuf[txlen++] = ((u8*)data)[0];
+-	txBuf[txlen++] = WRITE_CMD;
+-	txBuf[txlen++] = (datalen >> 8) & 0xFF;
+-	txBuf[txlen++] = datalen & 0xFF;
+-
+-	if (datalen > 0) {
+-		txlen += 3; // dummy byte
+-		memcpy(&txBuf[txlen], data + 1, datalen);
+-		txlen += datalen;
++	while (len--) {
++		crc ^= *buf++;
++		for (bit = 0; bit < 8; bit++)
++			crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
+ 	}
+ 
+-	struct spi_message	msg;
++	return crc;
++}
++
++static int ft8756_transfer(struct ft8756_ts *ts, u8 reg, const u8 *write_buf,
++			   u8 *read_buf, size_t len)
++{
++	struct spi_device *spi = to_spi_device(ts->dev);
+ 	struct spi_transfer xfer = {
+-		.tx_buf = txBuf,
+-		.rx_buf = rxBuf,
+-		.len = txlen,
++		.tx_buf = ts->tx,
++		.rx_buf = ts->rx,
+ 	};
+-
+-	spi_message_init(&msg);
+-	spi_message_add_tail(&xfer, &msg);
+-
+-	for(int i = 0; i < FT8756_MAX_RETRIES; i++) {
++	struct spi_message msg;
++	u8 *payload = ts->rx + FT8756_DATA_OFFSET;
++	int i, ret;
++
++	if (len > POINT_DATA_LEN)
++		return -EMSGSIZE;
++
++	/* An address-only write omits the dummy bytes. Reads always use CRC. */
++	xfer.len = len ? FT8756_DATA_OFFSET + len : 4;
++	if (read_buf)
++		xfer.len += FT8756_CRC_LEN;
++
++	memset(ts->tx, 0, xfer.len);
++	ts->tx[0] = reg;
++	ts->tx[1] = read_buf ? READ_CMD : WRITE_CMD;
++	put_unaligned_be16(len, ts->tx + 2);
++	if (write_buf && len)
++		memcpy(ts->tx + FT8756_DATA_OFFSET, write_buf, len);
++
++	spi_message_init_with_transfers(&msg, &xfer, 1);
++	for (i = 0; i < FT8756_MAX_RETRIES; i++) {
+ 		ret = spi_sync(spi, &msg);
+-		if(ret) {
+-			dev_err(dev, "transfer error: %d", ret);
+-			usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
+-			continue;
+-		}
+-		if ((rxBuf[3] &0xA0) == 0) {
+-			break;
+-		} else {
+-			dev_err(dev, "Failed to write data status: 0x%X", rxBuf[3]);
++		if (!ret && (msg.actual_length != xfer.len || (ts->rx[3] & 0xa0)))
+ 			ret = -EIO;
+-			usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
+-		}
++		if (!ret && read_buf &&
++		    ft8756_crc(payload, len) != get_unaligned_le16(payload + len))
++			ret = -EBADMSG;
++		if (!ret)
++			break;
++		usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
+ 	}
+-
+ 	usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
++
++	if (!ret && read_buf)
++		memcpy(read_buf, payload, len);
++
+ 	return ret;
+ }
+ 
+-/*
+- * this function is nearly direct copy from vendor source
+-*/
+-static int ft8756_spi_read(void *dev, const void *reg_buf, size_t reg_size, void *val_buf, size_t val_size)
++static int ft8756_spi_write(void *context, const void *data, size_t len)
+ {
+-	struct spi_device *spi = to_spi_device((struct device *)dev);
+-	int ret, i, j;
+-	u32 txlen = 0;
+-	u8 *txBuf = devm_kzalloc(dev, 4, GFP_KERNEL);
+-	if (!txBuf)
+-		return -ENOMEM;
+-	u8 *rxBuf = devm_kzalloc(dev, val_size + 9, GFP_KERNEL);
+-	if (!rxBuf)
+-		return -ENOMEM;
+-	u32 dp = 0;
+-	u16 crc = 0xFFFF;
+-
+-	txBuf[txlen++] = ((u8*)reg_buf)[0];
+-	txBuf[txlen++] = READ_CMD;
+-	txBuf[txlen++] = (val_size >> 8) & 0xFF;
+-	txBuf[txlen++] = val_size & 0xFF;
+-	dp = txlen + 3;
+-	txlen = dp + val_size;
+-	if(txBuf[1] & DATA_CRC_EN)
+-		txlen += 2;
+-
+-	struct spi_message	msg;
+-	struct spi_transfer xfer = {
+-		.tx_buf = txBuf,
+-		.rx_buf = rxBuf,
+-		.len = txlen,
+-	};
++	const u8 *buf = data;
+ 
+-	spi_message_init(&msg);
+-	spi_message_add_tail(&xfer, &msg);
++	if (!buf || !len)
++		return -EINVAL;
+ 
+-	for(i = 0; i < FT8756_MAX_RETRIES; i++) {
+-		ret = spi_sync(spi, &msg);
+-		if(ret) {
+-			dev_err(dev, "transfer error: %d", ret);
+-			usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
+-			continue;
+-		}
+-		if ((rxBuf[3] & 0xA0) == 0) {
+-			memcpy(val_buf, &rxBuf[dp], val_size);
+-			if(txBuf[1] & DATA_CRC_EN) {
+-				for(j = 0; j < (txlen - dp - 2); j++) {
+-					crc ^= rxBuf[dp + j];
+-					for(u8 k = 0; k < 8; k++)
+-						crc = crc & 1 ? (crc >> 1) ^ 0x8408 : crc >> 1;
+-				}
+-				u16 crc_read = (u16) (rxBuf[txlen - 1] << 8) + rxBuf[txlen - 2];
+-				if (crc != crc_read) {
+-					dev_err(dev, "crc error: 0x%02x expected, got 0x%02x", crc, crc_read);
+-					usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
+-					continue;
+-				}
+-			}
+-			break;
+-		} else {
+-			dev_err(dev, "Failed to read data status: 0x%X", rxBuf[3]);
+-			ret = -EIO;
+-			usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
+-		}
+-	}
++	return ft8756_transfer(context, buf[0], buf + 1, NULL, len - 1);
++}
+ 
+-	usleep_range(CS_HIGH_DELAY, CS_HIGH_DELAY + 100);
+-	return ret;
++static int ft8756_spi_read(void *context, const void *reg_buf, size_t reg_size,
++			   void *val_buf, size_t val_size)
++{
++	if (!reg_buf || reg_size != 1 || !val_buf || !val_size)
++		return -EINVAL;
++
++	return ft8756_transfer(context, *(const u8 *)reg_buf, NULL, val_buf, val_size);
+ }
+ 
+-const struct regmap_config ft8756_regmap_config_32bit = {
++static const struct regmap_config ft8756_regmap_config = {
++	.max_raw_read = POINT_DATA_LEN,
++	.max_raw_write = POINT_DATA_LEN,
+ 	.reg_bits = 8,
+ 	.val_bits = 8,
+ 	.read = ft8756_spi_read,
+@@ -251,9 +212,14 @@ static int ft8756_check_chip_id(struct ft8756_ts *ts)
+ 	ft8756_reset(ts);
+ 
+ 	ret = regmap_raw_read(ts->regmap, 0xA3, &buf[0], 1);
++	if (ret)
++		return ret;
+ 	ret = regmap_raw_read(ts->regmap, 0x9F, &buf[1], 1);
+-	chip_id = (buf[0] << 8) | buf[1];
+-	if (chip_id != 0x5652 || ret) {
++	if (ret)
++		return ret;
++
++	chip_id = get_unaligned_be16(buf);
++	if (chip_id != 0x5652) {
+ 		dev_err(ts->dev, "Chip ID mismatch: expected 0x%x, got 0x%x", 0x5652, chip_id);
+ 		goto fallback;
+ 	}
+@@ -267,9 +233,12 @@ fallback:
+ 
+ 	msleep(15);
+ 
+-	ret = regmap_raw_read(ts->regmap, FT8756_CMD_READ_ID, &chip_id, 2);
+-	chip_id = cpu_to_be16(chip_id);
+-	if (chip_id != 0x8756 || ret) {
++	ret = regmap_raw_read(ts->regmap, FT8756_CMD_READ_ID, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	chip_id = get_unaligned_be16(buf);
++	if (chip_id != 0x8756) {
+ 		dev_err(ts->dev, "Chip ID mismatch: expected 0x%x, got 0x%x", 0x8756, chip_id);
+ 		ret = -ENODEV;
+ 		goto exit;
+@@ -421,8 +390,6 @@ static irqreturn_t ft8756_irq_handler(int irq, void *dev_id)
+ static int ft8756_spi_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+-	struct regmap_config *regmap_config;
+-	size_t max_size;
+ 	int ret = 0;
+ 
+ 	dev_info(dev, "enter %s", __func__);
+@@ -439,28 +406,25 @@ static int ft8756_spi_probe(struct spi_device *spi)
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Allocate and copy the default regmap configuration */
+-	regmap_config = devm_kmemdup(dev, &ft8756_regmap_config_32bit,
+-					 sizeof(*regmap_config), GFP_KERNEL);
+-	if (!regmap_config) {
+-		dev_err(dev, "memdup regmap_config fail\n");
+-		return -ENOMEM;
+-	}
++	/* A point report must fit in a single full-duplex transfer. */
++	if (spi_max_transfer_size(spi) < FT8756_FRAME_LEN)
++		return -EMSGSIZE;
+ 
+-	/* Calculate the maximum raw read and write sizes based on SPI transfer size */
+-	max_size = spi_max_transfer_size(spi);
+-	regmap_config->max_raw_read = max_size - 9;
+-	regmap_config->max_raw_write = max_size - 9;
++	ts->dev = dev;
++	ts->tx = devm_kzalloc(dev, FT8756_FRAME_LEN, GFP_KERNEL);
++	if (!ts->tx)
++		return -ENOMEM;
++	ts->rx = devm_kzalloc(dev, FT8756_FRAME_LEN, GFP_KERNEL);
++	if (!ts->rx)
++		return -ENOMEM;
+ 
+-	/* Initialize the regmap using the provided configuration */
+-	ts->regmap = devm_regmap_init(dev, NULL, spi, regmap_config);
++	ts->regmap = devm_regmap_init(dev, NULL, ts, &ft8756_regmap_config);
+ 	if (IS_ERR(ts->regmap))
+ 		return PTR_ERR(ts->regmap);
+ 
+ 	/* Set the device-specific data to the allocated structure */
+ 	dev_set_drvdata(dev, ts);
+ 
+-	ts->dev = dev;
+ 	ts->irq = spi->irq;
+ 
+ 	/* Allocate memory for GPIO supplies */

@@ -1,0 +1,296 @@
+Subject: arm64: qcom: opt in to alioth flashless SDX55M on PCIe2
+
+Based on Dawid Wróbel's RFC patches 2, 4, 5, 6 and 7 (Dec 2026)
+https://lore.kernel.org/r/20261211-work-sdx55m-rfc-b4-v1-0-760486466777@dawidwrobel.com
+
+Scope the PCI profile and GIC changes to alioth. Keep QRTR IPCR and
+IP_HW0 without separate diagnostic, flash programmer or MBIM channels.
+Reserve the endpoint with a board-specific alias. Never fall through
+to the generic X55 firmware request on a partial match.
+Use output-disable on GPIO1/3 per qcom,tlmm-common.yaml. On msm this
+clears the same output-enable bit as the legacy input-enable encoding.
+No change to the mhi_controller ABI. A companion file from cellular/kernel
+supplies the client. This patch is deliberately outside kernel/series.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-alioth.dts
+@@ -1415,4 +1415,66 @@
+ &venus {
+ 	firmware-name = "qcom/sm8250/xiaomi/alioth/venus.mbn";
+ 	status = "okay";
+-};
+\ No newline at end of file
++};
++/*
++ * Optional flashless X55 (Kona domain 2). GIC INTIDs 864..895 match
++ * downstream SPI 832..863. Do not change the WLAN controller's MSI.
++ */
++&intc {
++	msi-controller;
++	mbi-ranges = <864 32>;
++	mbi-alias = <0x0 0x17a10000>;
++};
++
++&{/aliases} {
++	alioth-modem = &alioth_sdx55m;
++};
++
++&pcie2 {
++	msi-map = <0x0 &intc 0x0 0x1000>;
++	pinctrl-0 = <&pcie2_default_state>, <&mdm2ap_default>,
++		    <&mdm_ap2mdm_status_active>, <&mdm_ap2mdm_errfatal_active>;
++
++	status = "okay";
++
++	pcie@0 {
++		alioth_sdx55m: wwan@0 {
++			compatible = "pci17cb,0306";
++			reg = <0x10000 0x0 0x0 0x0 0x0>;
++			qcom,flashless;
++		};
++	};
++};
++
++&pcie2_phy {
++	vdda-phy-supply = <&vreg_l5a_0p88>;
++	vdda-pll-supply = <&vreg_l9a_1p2>;
++
++	status = "okay";
++};
++
++&tlmm {
++	mdm2ap_default: mdm2ap-default-state {
++		pins = "gpio1", "gpio3";
++		function = "gpio";
++		output-disable;
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	mdm_ap2mdm_status_active: mdm-ap2mdm-status-active-state {
++		pins = "gpio56";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	mdm_ap2mdm_errfatal_active: mdm-ap2mdm-errfatal-active-state {
++		pins = "gpio57";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-low;
++	};
++};
+diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
+--- a/drivers/bus/mhi/host/pci_generic.c
++++ b/drivers/bus/mhi/host/pci_generic.c
+@@ -12,6 +12,7 @@
+ #include <linux/device.h>
+ #include <linux/mhi.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/timer.h>
+@@ -46,6 +47,7 @@
+  * @sideband_wake: Devices using dedicated sideband GPIO for wakeup instead
+  *		   of inband wake support (such as sdx24)
+  * @no_m3: M3 not supported
++ * @no_runtime_pm: skip runtime M3, keep system suspend support
+  * @reset_on_remove: Set true for devices that require SoC during driver removal
+  */
+ struct mhi_pci_dev_info {
+@@ -61,6 +63,7 @@
+ 	unsigned int mru_default;
+ 	bool sideband_wake;
+ 	bool no_m3;
++	bool no_runtime_pm;
+ 	bool reset_on_remove;
+ };
+ 
+@@ -92,6 +95,22 @@
+ 		.lpm_notify = false,			\
+ 		.offload_channel = false,		\
+ 		.doorbell_mode_switch = false,		\
++	}
++
++#define MHI_CHANNEL_CONFIG_DL_WAKE(ch_num, ch_name, el_count, ev_ring) \
++	{						\
++		.num = ch_num,				\
++		.name = ch_name,			\
++		.num_elements = el_count,		\
++		.event_ring = ev_ring,			\
++		.dir = DMA_FROM_DEVICE,			\
++		.ee_mask = BIT(MHI_EE_AMSS),		\
++		.pollcfg = 0,				\
++		.doorbell = MHI_DB_BRST_DISABLE,	\
++		.lpm_notify = false,			\
++		.offload_channel = false,		\
++		.doorbell_mode_switch = false,		\
++		.wake_capable = true,			\
+ 	}
+ 
+ #define MHI_EVENT_CONFIG_CTRL(ev_ring, el_count) \
+@@ -413,6 +432,51 @@
+ 	.dma_data_width = 32,
+ 	.mru_default = 32768,
+ 	.sideband_wake = false,
++};
++
++static const struct mhi_channel_config mhi_qcom_sdx55m_channels[] = {
++	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 1),
++	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 1),
++	/* EFS sync, served by the Sahara driver; the name selects that flow */
++	MHI_CHANNEL_CONFIG_UL(10, "SAHARA_EFS", 64, 1),
++	MHI_CHANNEL_CONFIG_DL_WAKE(11, "SAHARA_EFS", 64, 1),
++	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 64, 2),
++	MHI_CHANNEL_CONFIG_DL(21, "IPCR", 64, 2),
++	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 512, 4),
++	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 512, 5),
++};
++
++static struct mhi_event_config mhi_qcom_sdx55m_events[] = {
++	/* first ring is control+data ring */
++	MHI_EVENT_CONFIG_CTRL(0, 64),
++	/* Keep the RFC ring numbering. IPCR is the sole QMI control path. */
++	MHI_EVENT_CONFIG_SW_DATA(1, 256),
++	MHI_EVENT_CONFIG_SW_DATA(2, 256),
++	MHI_EVENT_CONFIG_SW_DATA(3, 256),
++	/* Hardware channels request dedicated hardware event rings */
++	MHI_EVENT_CONFIG_HW_DATA(4, 1024, 100),
++	MHI_EVENT_CONFIG_HW_DATA(5, 2048, 101),
++};
++
++static const struct mhi_controller_config mhi_qcom_sdx55m_config = {
++	.max_channels = 128,
++	.timeout_ms = 120000,
++	.num_channels = ARRAY_SIZE(mhi_qcom_sdx55m_channels),
++	.ch_cfg = mhi_qcom_sdx55m_channels,
++	.num_events = ARRAY_SIZE(mhi_qcom_sdx55m_events),
++	.event_cfg = mhi_qcom_sdx55m_events,
++};
++
++/* Flashless SDX55M, selected from DT by mhi_pci_get_dev_info() */
++static const struct mhi_pci_dev_info mhi_qcom_sdx55m_info = {
++	.name = "qcom-sdx55m-alioth",
++	.fw = "qcom/sdx55m/sbl1.mbn",
++	.config = &mhi_qcom_sdx55m_config,
++	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
++	.dma_data_width = 32,
++	.mru_default = 32768,
++	.sideband_wake = false,
++	.no_runtime_pm = true,
+ };
+ 
+ static const struct mhi_pci_dev_info mhi_qcom_sdx35_info = {
+@@ -1093,6 +1157,7 @@
+ 	struct work_struct recovery_work;
+ 	struct timer_list health_check_timer;
+ 	unsigned long status;
++	bool runtime_pm_enabled;
+ 	bool reset_on_remove;
+ };
+ 
+@@ -1358,14 +1423,53 @@
+ 	return ret;
+ }
+ 
++/* Staging the modules or discovering PCIe2 alone must not start the modem. */
++static bool alioth_sdx55m;
++module_param(alioth_sdx55m, bool, 0400);
++MODULE_PARM_DESC(alioth_sdx55m, "Permit flashless X55M firmware upload on alioth");
++
++static const struct mhi_pci_dev_info *mhi_pci_get_dev_info(struct pci_dev *pdev,
++							 const struct pci_device_id *id)
++{
++	struct device_node *np = pdev->dev.of_node;
++	struct device_node *target = of_find_node_by_path("alioth-modem");
++	bool board = of_machine_is_compatible("xiaomi,alioth");
++	bool reserved = target && target == np;
++	bool x55, slot, compatible, flashless;
++	int len = 0;
++
++	if (!board && !target)
++		return (const struct mhi_pci_dev_info *)id->driver_data;
++	of_node_put(target);
++
++	x55 = pdev->vendor == PCI_VENDOR_ID_QCOM && pdev->device == 0x0306;
++	slot = pci_domain_nr(pdev->bus) == 2 && pdev->bus->number == 1 &&
++	       pdev->devfn == PCI_DEVFN(0, 0);
++	compatible = np && of_device_is_compatible(np, "pci17cb,0306");
++	flashless = np && of_find_property(np, "qcom,flashless", &len);
++
++	/* The generic X55 profile also requests sbl1.mbn. Reject partial matches. */
++	if (!reserved && !slot && !x55 && !compatible && !flashless)
++		return (const struct mhi_pci_dev_info *)id->driver_data;
++	if (!alioth_sdx55m || !board || !reserved || !slot || !x55 ||
++	    !compatible || !flashless || len || !of_device_is_available(np) ||
++	    pdev->is_virtfn)
++		return NULL;
++
++	return &mhi_qcom_sdx55m_info;
++}
++
+ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+-	const struct mhi_pci_dev_info *info = (struct mhi_pci_dev_info *) id->driver_data;
++	const struct mhi_pci_dev_info *info = mhi_pci_get_dev_info(pdev, id);
+ 	const struct mhi_controller_config *mhi_cntrl_config;
+ 	struct mhi_pci_device *mhi_pdev;
+ 	struct mhi_controller *mhi_cntrl;
+ 	unsigned int dma_data_width;
+ 	int err;
++
++	if (!info)
++		return -ENODEV;
+ 
+ 	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
+ 
+@@ -1457,7 +1561,9 @@
+ 		mod_timer(&mhi_pdev->health_check_timer, jiffies + HEALTH_CHECK_PERIOD);
+ 
+ 	/* Allow runtime suspend only if both PME from D3Hot and M3 are supported */
+-	if (pci_pme_capable(pdev, PCI_D3hot) && !(info->no_m3)) {
++	if (pci_pme_capable(pdev, PCI_D3hot) && !info->no_m3 &&
++	    !info->no_runtime_pm) {
++		mhi_pdev->runtime_pm_enabled = true;
+ 		pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
+ 		pm_runtime_use_autosuspend(&pdev->dev);
+ 		pm_runtime_mark_last_busy(&pdev->dev);
+@@ -1492,7 +1598,7 @@
+ 	}
+ 
+ 	/* balancing probe put_noidle */
+-	if (pci_pme_capable(pdev, PCI_D3hot))
++	if (mhi_pdev->runtime_pm_enabled)
+ 		pm_runtime_get_noresume(&pdev->dev);
+ 
+ 	if (mhi_pdev->reset_on_remove)
+diff --git a/drivers/bus/mhi/host/Kconfig b/drivers/bus/mhi/host/Kconfig
+--- a/drivers/bus/mhi/host/Kconfig
++++ b/drivers/bus/mhi/host/Kconfig
+@@ -29,3 +29,12 @@
+ 	  This driver provides MHI PCI controller driver for devices such as
+ 	  Qualcomm SDX55 based PCIe modems.
+ 
++
++config MHI_SAHARA_ALIOTH
++	tristate "Read-only flashless SDX55M firmware transport on alioth"
++	depends on MHI_BUS_PCI_GENERIC && ARCH_QCOM && OF
++	help
++	  Serve an explicitly staged local firmware set to the external X55M
++	  on alioth. There are no EFS writes or host-visible memory dumps.
++	  Select M if testing a flashless modem with the optional alioth
++	  device tree and approved local firmware files. Otherwise say N.
+diff --git a/drivers/bus/mhi/host/Makefile b/drivers/bus/mhi/host/Makefile
+--- a/drivers/bus/mhi/host/Makefile
++++ b/drivers/bus/mhi/host/Makefile
+@@ -4,3 +4,5 @@
+ 
+ obj-$(CONFIG_MHI_BUS_PCI_GENERIC) += mhi_pci_generic.o
+ mhi_pci_generic-y += pci_generic.o
++
++obj-$(CONFIG_MHI_SAHARA_ALIOTH) += alioth_sahara.o

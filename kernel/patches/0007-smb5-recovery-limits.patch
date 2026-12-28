@@ -1,0 +1,271 @@
+Subject: power: supply: pm8150b: bound input requests for the alioth recovery profile
+
+An APSD DCP result is not a PD contract. On this board the PMIC TCPM
+backend has no set_current_limit callback. Do not promote inputs based
+on a charger type or turn a lower firmware setting into a higher one.
+Keep AICL and hardware input selection. Preserve the requested limit
+across edges and never use code zero as an assumed input disconnect.
+
+The previous kernel may have left an invalid float-voltage value. Use
+the PM8150B encoding and the battery limit only to reject unsafe input
+settings. Leave the firmware alone and keep power telemetry and explicit
+disable available when verification fails. No change to charge voltage,
+battery limits, calibration, or automatic charging enable state.
+
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -256,11 +256,11 @@
+ #define AICL_RERUN_TIME_MASK			GENMASK(1, 0)
+ 
+ #define SDP_CURRENT_UA			500000
+-#define BC12_CURRENT_UA			1500000
+ #define SMB5_APSD_POLLS			5
+ 
+ /* The PM8150B input current limit has 50 mA steps. */
+ #define CURRENT_SCALE_FACTOR		50000
++#define PM8150B_MAX_ICL_CODE		100
+ /* clang-format on */
+ 
+ enum charger_status {
+@@ -288,7 +288,8 @@
+  * @regmap:		Register map
+  * @input_lock:		Protects plug events and USB input limit programming
+  * @user_limit_ua:	Additional ceiling requested through CURRENT_MAX
+- * @source_limit_ua:	Conservative ceiling for the detected BC1.2 source
++ * @source_limit_ua:	Firmware input limit capped at the recovery request
++ * @observe_only:	Unverified firmware voltage or input settings
+  * @reset_pending:	Conservative limit not yet restored after an edge
+  * @apsd_polls:		Remaining passive polls for this attachment
+  * @status_change_work: Worker to handle plug/unplug events
+@@ -308,6 +309,7 @@
+ 	unsigned int source_limit_ua;
+ 	unsigned int apsd_polls;
+ 	bool reset_pending;
++	bool observe_only;
+ 
+ 	struct delayed_work status_change_work;
+ 	int cable_irq;
+@@ -508,14 +510,19 @@
+ 	}
+ }
+ 
+-static inline int smb5_get_current_limit(struct smb5_chip *chip,
+-					 unsigned int *val)
+-{
+-	int rc = regmap_read(chip->regmap, chip->base + AICL_STATUS, val);
+-
+-	if (rc >= 0)
+-		*val *= CURRENT_SCALE_FACTOR;
+-	return rc;
++static int smb5_get_current_limit(struct smb5_chip *chip, int *val)
++{
++	unsigned int raw;
++	int rc;
++
++	rc = regmap_read(chip->regmap, chip->base + AICL_STATUS, &raw);
++	if (rc)
++		return rc;
++	if (raw > PM8150B_MAX_ICL_CODE)
++		return -ENODATA;
++
++	*val = raw * CURRENT_SCALE_FACTOR;
++	return 0;
+ }
+ 
+ static int smb5_apply_limit(struct smb5_chip *chip, unsigned int user_ua,
+@@ -527,12 +534,31 @@
+ 			    limit / CURRENT_SCALE_FACTOR);
+ }
+ 
++static int smb5_reduce_input(struct smb5_chip *chip)
++{
++	unsigned int icl;
++	int rc;
++
++	/* An attach or a retry must never restore a previously higher value. */
++	rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &icl);
++	if (rc)
++		return rc;
++	if (!icl || icl > PM8150B_MAX_ICL_CODE)
++		return -ENODATA;
++	if (icl <= chip->user_limit_ua / CURRENT_SCALE_FACTOR)
++		return 0;
++
++	return smb5_apply_limit(chip, chip->user_limit_ua, chip->source_limit_ua);
++}
++
+ static int smb5_set_current_limit(struct smb5_chip *chip, int val)
+ {
+ 	int rc;
+ 
+-	if (val < 0 || val > BC12_CURRENT_UA)
++	if (val < CURRENT_SCALE_FACTOR || val > SDP_CURRENT_UA)
+ 		return -EINVAL;
++	if (chip->observe_only || (unsigned int)val > chip->source_limit_ua)
++		return -EPERM;
+ 
+ 	guard(mutex)(&chip->input_lock);
+ 	rc = smb5_apply_limit(chip, val, chip->source_limit_ua);
+@@ -546,6 +572,8 @@
+ {
+ 	if (val > 1)
+ 		return -EINVAL;
++	if (val && chip->observe_only)
++		return -EPERM;
+ 
+ 	return regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+ 				  CHARGING_ENABLE_CMD_BIT, val ? CHARGING_ENABLE_CMD_BIT : 0);
+@@ -555,8 +583,7 @@
+ {
+ 	struct smb5_chip *chip = container_of(to_delayed_work(work),
+ 					      struct smb5_chip, status_change_work);
+-	unsigned int source_ua = SDP_CURRENT_UA;
+-	int type, online, rc;
++	int type, rc;
+ 
+ 	guard(mutex)(&chip->input_lock);
+ 	/* A new plug edge may have requeued us while we waited for the lock. */
+@@ -564,7 +591,7 @@
+ 		return;
+ 
+ 	if (chip->reset_pending) {
+-		rc = smb5_apply_limit(chip, chip->user_limit_ua, SDP_CURRENT_UA);
++		rc = smb5_reduce_input(chip);
+ 		if (rc)
+ 			goto retry;
+ 		chip->reset_pending = false;
+@@ -579,19 +606,7 @@
+ 	if (rc)
+ 		return;
+ 
+-	if (type == POWER_SUPPLY_USB_TYPE_CDP || type == POWER_SUPPLY_USB_TYPE_DCP)
+-		source_ua = BC12_CURRENT_UA;
+-
+-	rc = smb5_get_prop_usb_online(chip, &online);
+-	if (rc || !online)
+-		return;
+-
+-	rc = smb5_apply_limit(chip, chip->user_limit_ua, source_ua);
+-	if (rc)
+-		dev_err_ratelimited(chip->dev, "Failed to set input limit: %d\n", rc);
+-	else
+-		chip->source_limit_ua = source_ua;
+-
++	/* APSD identifies the source. It does not grant a PD current budget. */
+ 	power_supply_changed(chip->chg_psy);
+ 	return;
+ 
+@@ -667,6 +682,8 @@
+ 		*val = POWER_SUPPLY_HEALTH_COOL;
+ 	else if (stat & BAT_TEMP_STATUS_HOT_SOFT_BIT)
+ 		*val = POWER_SUPPLY_HEALTH_WARM;
++	else if (chip->observe_only)
++		*val = POWER_SUPPLY_HEALTH_UNKNOWN;
+ 	else
+ 		*val = POWER_SUPPLY_HEALTH_GOOD;
+ 
+@@ -761,10 +778,8 @@
+ 	struct smb5_chip *chip = data;
+ 
+ 	guard(mutex)(&chip->input_lock);
+-	/* Never carry a DCP limit into a new or as-yet unknown connection. */
+-	chip->source_limit_ua = SDP_CURRENT_UA;
+ 	chip->apsd_polls = SMB5_APSD_POLLS;
+-	chip->reset_pending = smb5_apply_limit(chip, chip->user_limit_ua, SDP_CURRENT_UA) != 0;
++	chip->reset_pending = !chip->observe_only && smb5_reduce_input(chip);
+ 	if (chip->reset_pending)
+ 		dev_err_ratelimited(chip->dev, "Failed to reset USB input limit\n");
+ 	mod_delayed_work(system_percpu_wq, &chip->status_change_work,
+@@ -813,7 +828,6 @@
+ 
+ /* Init sequence derived from vendor downstream driver */
+ static const struct smb5_register smb5_init_seq[] = {
+-	{ .addr = AICL_RERUN_TIME_CFG, .mask = AICL_RERUN_TIME_MASK, .val = 0 },
+ 	/* TCPM owns Type-C and VCONN. Only set the USBIN BC1.2 trigger. */
+ 	{ .addr = TYPE_C_CFG,
+ 	  .mask = BC1P2_START_ON_CC_BIT,
+@@ -835,14 +849,12 @@
+ 	  .mask = ICL_OVERRIDE_AFTER_APSD_BIT,
+ 	  .val = 0 },
+ 	/*
+-	 * Enable Automatic Input Current Limit, this will slowly ramp up the current
+-	 * When connected to a wall charger, and automatically stop when it detects
+-	 * the charger current limit (voltage drop?) or it reaches the programmed limit.
++	 * Keep firmware ADC selection and timing. Enable automatic limiting.
+ 	 */
+ 	{ .addr = USBIN_AICL_OPTIONS_CFG,
+-	  .mask = USBIN_AICL_PERIODIC_RERUN_EN_BIT | USBIN_AICL_ADC_EN_BIT
++	  .mask = USBIN_AICL_PERIODIC_RERUN_EN_BIT
+ 			| USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT,
+-	  .val = USBIN_AICL_PERIODIC_RERUN_EN_BIT | USBIN_AICL_ADC_EN_BIT
++	  .val = USBIN_AICL_PERIODIC_RERUN_EN_BIT
+ 			| USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT },
+ };
+ 
+@@ -917,6 +929,34 @@
+ 	return devm_add_action_or_reset(chip->dev, smb5_disable_bark_wake, chip);
+ }
+ 
++static bool smb5_input_settings_valid(struct smb5_chip *chip)
++{
++	struct fwnode_handle *battery;
++	unsigned int fv, icl, max_uv;
++	int rc;
++
++	/* The battery design voltage is a rejection bound, never a setpoint. */
++	battery = fwnode_find_reference(dev_fwnode(chip->dev), "monitored-battery", 0);
++	if (IS_ERR_OR_NULL(battery))
++		return false;
++	rc = fwnode_property_read_u32(battery, "voltage-max-design-microvolt", &max_uv);
++	fwnode_handle_put(battery);
++	if (rc)
++		return false;
++
++	/* PM8150B FV codes 0..119 represent 3600000..4790000 uV. */
++	rc = regmap_read(chip->regmap, chip->base + FLOAT_VOLTAGE_CFG, &fv);
++	if (rc || fv > 119 || 3600000 + fv * 10000 > max_uv)
++		return false;
++
++	rc = regmap_read(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG, &icl);
++	if (rc || !icl || icl > PM8150B_MAX_ICL_CODE)
++		return false;
++
++	chip->source_limit_ua = min(icl * CURRENT_SCALE_FACTOR, (unsigned int)SDP_CURRENT_UA);
++	return true;
++}
++
+ static int smb5_probe(struct platform_device *pdev)
+ {
+ 	struct power_supply_config supply_config = {};
+@@ -957,16 +997,21 @@
+ 		return dev_err_probe(chip->dev, rc, "Cannot service charger watchdog\n");
+ 
+ 	mutex_init(&chip->input_lock);
+-	chip->user_limit_ua = BC12_CURRENT_UA;
+-	chip->source_limit_ua = SDP_CURRENT_UA;
+ 	chip->apsd_polls = SMB5_APSD_POLLS;
+-	rc = smb5_apply_limit(chip, chip->user_limit_ua, chip->source_limit_ua);
+-	if (rc)
+-		return dev_err_probe(chip->dev, rc, "Failed to set initial USB limit\n");
+-
+-	rc = smb5_init_hw(chip);
+-	if (rc < 0)
+-		return rc;
++	chip->observe_only = !smb5_input_settings_valid(chip);
++	if (chip->observe_only) {
++		/* Retain telemetry and the explicit disable command. */
++		dev_warn(chip->dev, "Cannot verify firmware FV/ICL, leaving input policy alone\n");
++	} else {
++		chip->user_limit_ua = chip->source_limit_ua;
++		rc = smb5_reduce_input(chip);
++		if (rc)
++			return dev_err_probe(chip->dev, rc, "Failed to set initial USB limit\n");
++
++		rc = smb5_init_hw(chip);
++		if (rc < 0)
++			return rc;
++	}
+ 
+ 	supply_config.drv_data = chip;
+ 	supply_config.fwnode = pdev->dev.fwnode;

@@ -1,0 +1,29 @@
+{
+  "authorized_to_start": false,
+  "board_and_region_verified": false,
+  "cmnlib64_entries": 7,
+  "cmnlib64_reference_lengths": true,
+  "core_file_chains_complete": true,
+  "extracted_files": 0,
+  "fat_free_tail_removed": false,
+  "id38_name": "xbl_cfg.elf",
+  "id38_target": "xbl_config.elf",
+  "manufacturer_signature_verified": false,
+  "missing_oem_ids": [],
+  "modem_pr_directory": true,
+  "oem_ids": [
+    6,
+    8,
+    21,
+    23,
+    25,
+    29,
+    33,
+    36,
+    37,
+    38,
+    40,
+    41,
+    42
+  ]
+}

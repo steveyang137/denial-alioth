@@ -1,0 +1,2 @@
+# SM8250 already maps both GPU TSENS trips to the devfreq cooling device.
+CONFIG_DEVFREQ_THERMAL=y
