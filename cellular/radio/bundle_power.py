@@ -24,3 +24,15 @@ def power_library():
             raise ValueError("unexpected flow trial template")
         source = source.replace(key, value)
     return source + "\n" + (HERE / "power_probe.py").read_text()
+
+
+def dwell_library():
+    """Wait one more minute before the two final, fresh online observations."""
+    source = power_library()
+    previous = "fbf0e2969b2c044745637d6be5fdb26a6d4190d32c00b46819258d8a18682358"
+    check = 'self.paired_mode((2, 5), ("online",))'
+    if hashlib.sha256(source.encode()).hexdigest() != previous or source.count(check) != 1:
+        raise ValueError("unexpected power trial")
+    # paired_mode clears previous samples before waiting. PrTrial.pause
+    # continues file service, AMSS checks and supply supervision throughout.
+    return source.replace(check, 'self.paired_mode((62, 5), ("online",))')

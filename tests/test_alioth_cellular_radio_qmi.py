@@ -162,6 +162,34 @@ class RadioQmi(unittest.TestCase):
         for radio in (0, 3, 255):
             self.assertEqual(decode("strength", tlv(1, struct.pack("<bB", -81, radio)))["dbm"], {})
 
+    def test_standalone_rssi_and_lte_rsrp_bounds_and_message_scope(self):
+        for power in (0, 30, 31, 81, 124, 125, 128, 255):
+            entry = tlv(0x11, struct.pack("<HBB", 1, power, 8))
+            expected = {"lte_rssi": -power} if power in (31, 81, 124) else {}
+            self.assertEqual(decode("strength", entry)["dbm"], expected)
+        for power in (-32768, -141, -140, -101, -44, -43, 0, 32767):
+            entry = tlv(0x18, struct.pack("<h", power))
+            expected = {"lte_rsrp": power} if power in (-140, -101, -44) else {}
+            self.assertEqual(decode("strength", entry)["dbm"], expected)
+            # The same tag on Signal Info has a different meaning.
+            self.assertEqual(decode("signal", entry)["dbm"], {})
+
+    def test_strength_duplicate_sources_and_error_cannot_inflate_readings(self):
+        samples = (tlv(1, struct.pack("<bB", -70, 8)),
+                   tlv(0x10, struct.pack("<HbB", 1, -76, 8)),
+                   tlv(0x11, struct.pack("<HBB", 1, 80, 8)),
+                   tlv(0x18, struct.pack("<h", -103)))
+        # The original empty-request decoder keeps one reading per metric,
+        # preferring the main strength over the lists regardless of TLV order.
+        for fields in (samples, samples[::-1]):
+            self.assertEqual(decode("strength", *fields)["dbm"], {"lte_rssi": -70, "lte_rsrp": -103})
+            error = response("strength", *fields, result=struct.pack("<HH", 1, 74))
+            self.assertEqual(reply("strength", TXN, error), {"ok": False, "error": 74})
+        self.assertEqual(decode("strength", *samples[2:])["dbm"], {"lte_rssi": -80, "lte_rsrp": -103})
+        for entry in (tlv(0x11, b"\2\0\x50\x08"), tlv(0x11, b"\0\0\x50\x08"), tlv(0x18, b"\xff")):
+            with self.assertRaisesRegex(ValueError, "qmi_format"):
+                decode("strength", entry)
+
     def test_length_mismatches_are_not_read_as_signal(self):
         for kind, tag, data in [("signal", 0x14, LTE), ("signal", 0x17, b"\0" * 4),
                                 ("strength", 1, b"\0" * 2), ("strength", 16, b"\x01\0\x0a\x08"),
@@ -237,6 +265,32 @@ def libqmi_round_trip():
         free(text)
         unref(incoming)
         unref(outgoing)
+
+    # Cross-check optional NAS measurements in memory only. The radio trial
+    # still sends the original empty request checked above.
+    def rendered(message):
+        text = describe(message, None, b"")
+        assert text
+        try:
+            return c.string_at(text)
+        finally:
+            free(text)
+
+    outgoing = new(3, 1, TXN, 0x20)
+    assert outgoing and add(outgoing, 0x10, b"\x81\x00", 2, None)
+    assert data(outgoing) == bytes.fromhex("00 34 12 20 00 05 00 10 02 00 81 00")
+    assert b"rssi, lte-rsrp" in rendered(outgoing)
+    incoming = respond(outgoing, 0)
+    assert incoming
+    for tag, value in ((0x11, struct.pack("<HBB", 1, 80, 8)), (0x18, struct.pack("<h", -103))):
+        assert add(incoming, tag, value, len(value), None)
+    printed = rendered(incoming)
+    assert b"rssi = '80' radio_interface = 'lte'" in printed
+    assert b'"LTE RSRP" (0x18)' in printed and b"translated = -103" in printed
+    assert reply("strength", TXN, data(incoming)) == {
+        "ok": True, "dbm": {"lte_rssi": -80, "lte_rsrp": -103}}
+    unref(incoming)
+    unref(outgoing)
 
 
 if os.environ.get("ALIOTH_X55_E2E") == "1":

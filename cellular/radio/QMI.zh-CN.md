@@ -43,6 +43,18 @@
 
 [独立 C 测试](test-power-gates.c)检查驱动是否拒绝不合格或重复动作。[合成收发对照](../../tests/test_alioth_cellular_radio_power_wire.py)把手机库产生的请求和合成应答交给实际编译的驱动判据，覆盖 23 种时序。测试只校验两端行为，无法验证真实射频或基带接受哪种状态转换。
 
+### 在线后的延时对照
+
+[延时版本](bundle_power.py)校验第八轮手机程序的摘要后，只将最后一轮第一次采样前的等待从 2 秒延长到 62 秒。等待前清空旧的空槽计数和未注册判断。期间继续处理文件请求，检查 USB 供电、电池温度、AMSS 和控制服务。结束后重新采两组，仍间隔 5 秒，再查注册状态。若此时总耗时已达 90 秒，则放弃搜网，为最多 300 秒的扫描和末尾测量留足时间。未增加请求或延长总时限。
+
+[模拟时钟测试](../../tests/test_alioth_cellular_radio_power_probe.py)覆盖等待中的文件交接、拔线、温度达到 40°C、掉线以及随后出现插卡、受限或已注册的情况。[收发对照](../../tests/test_alioth_cellular_radio_power_wire.py)同时生成两种时序，比较 23 组请求和合成应答的字节是否一致。实机的信号和搜网结果仍须分别验证。
+
+### 强度读数与可选字段
+
+前八轮和延时对照都向 `0x0020` 发送空参数。成功且 `readings=0` 只能说明没有得到通过校验的数值，无法从摘要区分字段缺失、无效值或未知制式。同一制式的主强度、强度列表和 RSSI 列表按此顺序保留首个有效读数。即使多项都有值，摘要也只计一次。
+
+另用合成消息对照了 [libqmi 的请求掩码](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/libqmi-glib/qmi-enums-nas.h#L432-L457)。`0x0081` 指定 RSSI 和 LTE RSRP。ARM64 库识别了 [NAS 强度请求与回复](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L505-L626)的字段。测试把 RSSI 列表的无符号幅值 80 转为 −80 dBm，把有符号的 LTE RSRP −103 按 −103 dBm 读取。两个数字均为模拟输入。`0x004f` 和 `0x0020` 的字段号 `0x18` 含义不同，不能跨消息套用。
+
 ## 离线复核
 
 消息号与字段布局核对了 libqmi 1.38.0 的 [UIM](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-uim.json#L19-L92)、[DMS](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-dms.json#L448-L465)、[NAS 强度及网络搜索](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L505-L678)、[NAS 注册状态](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L731-L759)和 [NAS 信号](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L3777-L3869)定义。

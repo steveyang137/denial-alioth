@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 
 RADIO = Path(__file__).resolve().parents[1] / "cellular/radio"
-LIB = runpy.run_path(str(RADIO / "bundle_power.py"))["power_library"]()
+BUNDLE = runpy.run_path(str(RADIO / "bundle_power.py"))
+LIB, DWELL = BUNDLE["power_library"](), BUNDLE["dwell_library"]()
 RAM = runpy.run_path(str(Path(__file__).with_name("test_alioth_cellular_radio_ram_probe.py")))
 TRAY = RAM["OLD"]
 MemoryReplay = RAM["MemoryReplay"]
@@ -24,8 +25,8 @@ IDLE = " ".join(["0"] * 13) + "\n"
 
 
 class PowerReplay(MemoryReplay):
-    def __init__(self, **options):
-        with patch.dict(MemoryReplay.__init__.__globals__, {"LIB": LIB}):
+    def __init__(self, *, library=LIB, **options):
+        with patch.dict(MemoryReplay.__init__.__globals__, {"LIB": library}):
             super().__init__(**{"mode": MODES, **options})
         self.lib["status"] = lambda path: self.counters(path) + IDLE
         self.trial = self.lib["PowerTrial"]([], 0, self.service)
@@ -300,6 +301,104 @@ class PowerProbe(unittest.TestCase):
         with self.assertRaisesRegex(r.lib["TrialStop"], "trial_timeout"):
             r.trial.query("card")
         self.assertFalse(r.queries)
+
+    def test_minute_dwell_only_moves_the_two_online_samples_and_subsequent_requests(self):
+        self.assertEqual(DWELL.replace('((62, 5), ("online",))', '((2, 5), ("online",))'), LIB)
+        options = dict(serving=[SEARCHING, NO_SERVICE, SEARCHING], scan=70, signal=74, strength=b"")
+        old, new = PowerReplay(**options), PowerReplay(library=DWELL, **options)
+        for r in (old, new):
+            end = self.verify(r, *ACTIONS)
+            self.assertFalse(end["received_power"])
+            self.assertEqual((end["sent"], end["answers"]), (27, 27))
+            self.assertEqual(r.rows("scan")[0]["error"], 70)
+        self.assertEqual(old.queries, new.queries)
+        split = new.queries.index("enable") + 1
+        self.assertEqual(old.sent_at[:split], new.sent_at[:split])
+        self.assertEqual(new.queries[split:], PAIR + ["serving", "scan", "serving", "signal", "strength"])
+        for before, after in zip(old.sent_at[split:], new.sent_at[split:]):
+            self.assertAlmostEqual(after - before, 60, delta=0.05)
+        self.assertGreaterEqual(new.sent_at[split] - new.sent_at[split - 1], 62)
+        self.assertGreaterEqual(new.scan_start - new.sent_at[split - 1], 67)
+
+    def test_minute_dwell_services_files_and_invalidates_old_empty_slot_decisions(self):
+        r = PowerReplay(library=DWELL)
+        seen = []
+
+        def receive():
+            if not seen and r.sec >= 45:
+                seen.append((r.txn, r.trial.empty_samples, r.trial.unregistered, r.trial.authorized))
+                r.requests.extend([b"\1\0\2" + RAM["CHECK"], b"\1\0\3\0\1SECRET"])
+            return r.receive()
+
+        r.lib["pr_receive"] = receive
+        self.verify(r, *ACTIONS)
+        self.assertEqual(seen, [(16, 0, False, None)])
+        self.assertEqual(r.rows("pr_final")[0]["ram_check_written"], 1)
+        self.assertTrue(any(row["ms"] < 50000 and row["ram_check_written"] == 1
+                            for row in r.rows("pr")))
+
+    def test_minute_dwell_aborts_on_unplug_thermal_or_link_loss_before_resampling(self):
+        for key, reason in (("unplug", "supply"), ("hot", "supply"),
+                            ("lost", "mission_lost"), ("drop", "control_lost")):
+            with self.subTest(failure=key):
+                r = PowerReplay(library=DWELL, **{key: 49})
+                if key == "drop":
+                    r.lib["radio_status"] = lambda: r.link() if r.sec < 49 else {}
+                if key == "hot":
+                    env = {}
+                    exec(DWELL, env)
+                    env["TrialStop"] = r.lib["TrialStop"]
+                    r.lib["supply"] = env["supply"]
+
+                def read_sensor(path):
+                    return {"present": "1", "online": "1", "power_role": "sink", "health": "Good",
+                            "capacity": "88", "temp": "399" if r.sec < 49 else "400"}[path.name]
+
+                with patch.object(Path, "read_text", read_sensor), self.assertRaisesRegex(r.lib["TrialStop"], reason):
+                    r.run()
+                self.assertTrue(49 <= r.sec < 49.13)
+                self.assertEqual(r.queries[-1], "enable")
+                self.assertTrue(r.service.closed)
+
+    def test_minute_dwell_requires_fresh_empty_unrestricted_unregistered_online_pair(self):
+        for i in (4, 5):
+            for key, good, bad, stop in (
+                    ("physical", physical(1, 1), physical(2, 1), "unexpected_sim"),
+                    ("card", TRAY["logical"](), UNKNOWN, None),
+                    ("mode", None, mode(0, locked=1), None),
+                    ("mode", None, LOW, None),
+                    ("serving", SEARCHING, REGISTERED, "unexpected_registration")):
+                with self.subTest(field=key, sample=i):
+                    values = MODES.copy() if key == "mode" else [good] * 6
+                    values[2 if key == "serving" else i] = bad
+                    r = PowerReplay(library=DWELL, **{key: values})
+                    if stop:
+                        with self.assertRaisesRegex(r.lib["TrialStop"], stop):
+                            r.run()
+                    else:
+                        self.verify(r, "lower", "enable")
+                    self.assertGreaterEqual(r.sec, 76)
+                    self.assertNotIn("scan", r.queries)
+                    self.assertTrue(r.service.closed)
+
+    def test_minute_dwell_keeps_original_search_and_total_deadlines(self):
+        for delay in (299.9, 301):
+            r = PowerReplay(library=DWELL, scan_delay=delay)
+            self.verify(r, *ACTIONS)
+            row, = r.rows("scan")
+            self.assertEqual(row["result"], "ok" if delay < 300 else "timeout")
+            self.assertAlmostEqual(row["ms"] / 1000 - r.scan_start, min(delay, 300), delta=0.05)
+            self.assertLess(r.sec, 405)
+        r = PowerReplay(library=DWELL)
+        wait = r.trial.wait_for_link
+
+        def delayed_start():
+            wait()
+            r.trial.pause(15)
+
+        r.trial.wait_for_link = delayed_start
+        self.verify(r, "lower", "enable")
+        self.assertEqual(r.rows("skipped")[0]["reason"], "time_budget")
 
 
 if __name__ == "__main__":

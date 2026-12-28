@@ -24,7 +24,7 @@
 python3 -IB scripts/test-alioth-x55-source.py
 ```
 
-该入口在干净目录中通过了 **242 项测试**。加 `-v` 查看各项结果。仅核对八次无卡记录可运行 `python3 -IB tests/test_alioth_cellular_radio_record.py -v`。它会对照试验程序和模块摘要、事务数量、空槽判据、文件请求计数和重启后的检查结果。
+该入口在干净目录中通过了 **250 项测试**。加 `-v` 查看各项结果。仅核对八次无卡记录可运行 `python3 -IB tests/test_alioth_cellular_radio_record.py -v`。它会对照试验程序和模块摘要、事务数量、空槽判据、文件请求计数和重启后的检查结果。
 
 ## 阅读源码
 
@@ -35,7 +35,7 @@ python3 -IB scripts/test-alioth-x55-source.py
 
 [流控对照](cellular/radio/RAM_SERVICE.zh-CN.md#第六轮后的流控对照)保留每 5 包请求确认和 10 包暂停的限制，增加对高通双控制端口格式的识别，分别统计 QRTR、MHI 和设备锁等待。
 
-[临时低功耗时序](cellular/radio/QMI.zh-CN.md#临时低功耗与在线复核)在每个动作前重取连续两组空槽、模式和一次注册状态。共用同一套文件访问限制。
+[临时低功耗时序](cellular/radio/QMI.zh-CN.md#临时低功耗与在线复核)在每个动作前重取连续两组空槽、模式和一次注册状态。共用同一套文件访问限制。[延时对照](cellular/radio/QMI.zh-CN.md#在线后的延时对照)只延长最后两组采样前的等待，已通过模拟时钟和收发回放。
 
 ## 公开范围
 

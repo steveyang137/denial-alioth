@@ -43,23 +43,26 @@ class Transcript(MOCK["PowerReplay"]):
         return struct.pack("<HHH", self.txn, self.answers, flags) + self.frames
 
 
-def cases():
+def cases(library=MOCK["LIB"]):
     commands = []
     for registration in (MOCK["SEARCHING"], MOCK["NO_SERVICE"]):
         for start in ("SHUTDOWN", "LOW", "OFFLINE", "ONLINE"):
             states = MOCK["MODES"] if start == "SHUTDOWN" else [MOCK[start]] * 2 + [MOCK["ONLINE"]] * 2
-            commands.append(Transcript(mode=states, serving=registration).encode())
+            commands.append(Transcript(library=library, mode=states, serving=registration).encode())
     for key in ("lower", "enable", "scan"):
         for value in (52, 83, None):
-            commands.append(Transcript(**{key: value}).encode())
+            commands.append(Transcript(library=library, **{key: value}).encode())
     for opts in ({"card": MOCK["UNKNOWN"]}, {"physical": MOCK["physical"](0, 1)},
                  {"mode": MOCK["mode"](5, locked=1)}, {"mode": MOCK["mode"](6)},
                  {"serving": 74}, {"signal": 74, "strength": b""}):
-        commands.append(Transcript(**opts).encode())
+        commands.append(Transcript(library=library, **opts).encode())
     return struct.pack("<H", len(commands)) + b"".join(commands)
 
 
 class PowerWire(unittest.TestCase):
+    def test_delay_preserves_all_user_and_kernel_exchanges(self):
+        self.assertEqual(cases(MOCK["DWELL"]), cases())
+
     def stage(self, work):
         panel = BUILD["RadioPowerBuild"]().stage(work)
         shutil.copyfile(SRC / "test-power-wire.c", work / "test-power-wire.c")

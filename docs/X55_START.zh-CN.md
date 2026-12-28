@@ -4,7 +4,7 @@
 
 本次为机主同意的一次无 SIM、内存启动试验，使用手机自己的 `modem_b` 与外置基带专属数据。没有刷写分区、切换槽位、写回 EFS 或校准数据，也没有主动请求网络注册或拨号。未测量射频活动。此前的[枚举镜像](X55_PCIE.zh-CN.md)只证明端点可见。
 
-> 后续[无卡试验](X55_RADIO.zh-CN.md)已确认独立 IPCR 通道和 UIM、DMS、NAS 应答。两个物理槽报告空槽。首次请求在线时，基带返回错误 52，仍处于离线模式。以下仅记录首次启动。
+> 后续[无卡试验](X55_RADIO.zh-CN.md)已确认独立 IPCR 通道和 UIM、DMS、NAS 应答。两个物理槽均报告空槽。第八轮经临时低功耗后两次读到在线，主动搜网返回错误 70。以下仅记录首次启动。
 
 ## 本机证据
 
@@ -101,4 +101,4 @@ unshare --user --map-current-user --net -- env ALIOTH_X55_E2E=1 \
 
 ## 首次启动未验证的部分
 
-本次[启动专用控制器](../cellular/start/controller.c)只保留 SBL 2/3 和 AMSS 10/11。没有暴露 IPCR、IP_HW0，临时屏蔽了 ModemManager。一次短测无法证明 EFS 后续同步、连续启动成功率、休眠唤醒或长期功耗。后续[控制试验](X55_RADIO.zh-CN.md)只覆盖了独立 QRTR 的三项服务和无卡检查，仍需分别验证实际 SIM、网络注册、移动数据、电话、短信和 GNSS。原来的 [x55-stack-v1](../cellular/x55/README.zh-CN.md) 与 guard4 仍是各自的离线候选，未用于本次真机加载。
+本次[启动专用控制器](../cellular/start/controller.c)只保留 SBL 2/3 和 AMSS 10/11。没有暴露 IPCR、IP_HW0，临时屏蔽了 ModemManager。一次短测无法证明 EFS 后续同步、连续启动成功率、休眠唤醒或长期功耗。后续[控制试验](X55_RADIO.zh-CN.md)已验证独立 QRTR 的三项服务、物理空槽和无卡上线。实际 SIM、有效信号、成功搜网、网络注册、移动数据、电话、短信和 GNSS 仍待验证。原来的 [x55-stack-v1](../cellular/x55/README.zh-CN.md) 与 guard4 仍是各自的离线候选，未用于本次真机加载。
