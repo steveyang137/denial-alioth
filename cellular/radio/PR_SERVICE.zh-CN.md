@@ -8,6 +8,8 @@
 
 [第二至五轮无卡试验](../../docs/X55_RADIO.zh-CN.md)中，完整字段为 `0x301` 时没有请求到达用户态。第三轮只将其改为 `0x003`，UIM、DMS 和 NAS 首次同时可用的时间由 34.597 秒缩短至 3.650 秒。第四、五轮保留 `0x003`，在 3.578、3.607 秒发现三项服务。第三至五轮分别拒绝 15、15、17 次写请求。用户态未收到 RRQ，没有发送文件内容。未能据此确定离线原因。另见[固定参考件的全量读取回放](PR_FILES.zh-CN.md#配置读取回放)。
 
+[第六轮](RAM_SERVICE.zh-CN.md)用派生类单独处理两个手机内存对象，保留这里的原厂文件读取逻辑。原厂配置有 5 次传输完成，另有 1 次只查大小和 1 个未完成会话。
+
 ## 读取范围
 
 `PrService(reader, files)` 接收 [pr_files.py](pr_files.py) 校验后的只读索引。参考[同板路径定义](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/tqftpserv-sdx55/translate.c#L22-L28)，仅接受以下四个前缀。前缀和相对名均按 ASCII 忽略大小写。

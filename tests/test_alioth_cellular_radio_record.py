@@ -16,12 +16,14 @@ LIBRARIES = {
     "radio-iid3": ("bundle_iid3.py", "iid3_library"),
     "radio-tray": ("bundle_tray.py", "tray_library"),
     "radio-settle": ("bundle_tray.py", "settled_library"),
+    "radio-ram": ("bundle_ram.py", "ram_library"),
 }
 TRAY_RUNS = {"radio-tray", "radio-settle"}
 RECORDS = {
     name: json.loads((FIXTURES / f"k40-x55-{name}.json").read_text())
     for name in LIBRARIES
 }
+QUERIED = {name: r for name, r in RECORDS.items() if name != "radio-ram"}
 
 
 def phases(record, phase):
@@ -54,7 +56,7 @@ class RadioRecords(unittest.TestCase):
                                  (phone["PR_COUNT"], phone["PR_BYTES"]))
 
     def test_each_boot_and_return_to_daily(self):
-        for record in RECORDS.values():
+        for name, record in RECORDS.items():
             rows = record["reports"]
             self.assertTrue(record["slot_b"] and record["sim_removed_by_owner"])
             self.assertFalse(record["network_channels"] or record["system_qrtr"])
@@ -63,7 +65,10 @@ class RadioRecords(unittest.TestCase):
             self.assertLess(record["ram_boot_utc"], rows[1]["utc"])
             expected = ["before", "modules_in_ram", "gates", "sealed", "opt_in", "probe",
                         "mission", "skipped", "finished", "clean", "return", "daily"]
-            self.assertEqual([r["phase"] for r in rows if r["phase"] in expected], expected)
+            sequence = set(expected) | {"stop", "ram_clear"}
+            if name == "radio-ram":
+                expected = expected[:6] + ["ram_clear", "stop", "return", "daily"]
+            self.assertEqual([r["phase"] for r in rows if r["phase"] in sequence], expected)
             self.assertTrue(rows[0]["recovery"] and rows[0]["OEM_verified"])
             sealed, = phases(record, "sealed")
             self.assertEqual((sealed["oem_count"], sealed["private_count"]), (13, 4))
@@ -76,7 +81,7 @@ class RadioRecords(unittest.TestCase):
                     self.assertTrue(50 <= row["temp_decic"] < 400)
 
     def test_queries_follow_both_mission_and_service_discovery(self):
-        for name, record in RECORDS.items():
+        for name, record in QUERIED.items():
             mission, = phases(record, "mission")
             self.assertTrue(mission["runtime_bound"] and mission["ipcr_bound"])
             self.assertEqual(mission["events"], ["sbl", "amss"])
@@ -98,7 +103,7 @@ class RadioRecords(unittest.TestCase):
             self.assertEqual(mission["ms"] > ready["ms"], name in TRAY_RUNS | {"radio-iid3"})
 
     def test_transactions_have_replies_even_when_information_is_unavailable(self):
-        for name, record in RECORDS.items():
+        for name, record in QUERIED.items():
             queries = [r for r in record["reports"] if "txn" in r]
             expected = {"card": 5, "mode": 5, "serving": 2, "signal": 2, "strength": 2}
             if name != "radio":
@@ -128,7 +133,7 @@ class RadioRecords(unittest.TestCase):
             self.assertFalse(end["received_power"])
 
     def test_physical_and_logical_slot_observations_are_independent(self):
-        for name, record in RECORDS.items():
+        for name, record in QUERIED.items():
             for number, q in enumerate(phases(record, "card")):
                 unknown = name == "radio-iid3" and number == 0
                 state = "unknown" if unknown else "error"
@@ -187,6 +192,43 @@ class RadioRecords(unittest.TestCase):
         self.assertEqual([q["denied"] for q in phases(late, "pr")], [0, 1, 14, 15, 16, 17])
         final, = phases(late, "pr_final")
         self.assertEqual((final["denied"], final["rrq"], final["data_bytes"]), (17, 0, 0))
+
+    def test_ram_file_exchange_stopped_before_radio_commands(self):
+        r = RECORDS["radio-ram"]
+        first = next(s for s in phases(r, "transfer") if s["amss"])
+        self.assertEqual((first["ms"], first["driver"], first["cached"]), (2508, "amss", "amss"))
+        self.assertTrue(first["ipcr_bound"] and first["runtime_bound"])
+        self.assertEqual(first["events"], ["sbl", "amss"])
+        self.assertEqual(first["requested"], first["ended"])
+        self.assertFalse(any("txn" in row for row in r["reports"]))
+        self.assertTrue(phases(r, "ipcr"))
+        for ipcr in phases(r, "ipcr"):
+            self.assertEqual((ipcr["sent"], ipcr["answers"], ipcr["target"]), (0, 0, 0))
+        self.assertEqual([x["reason"] for x in phases(r, "stop")], ["configuration_flow"])
+        self.assertEqual([x["buffers_zero"] for x in phases(r, "ram_clear")], [True])
+        self.assertEqual([x["phase"] for x in r["reports"][-5:]],
+                         ["pr_final", "ram_clear", "stop", "return", "daily"])
+        self.assertFalse(any(phases(r, x) for x in ("mission", "enable", "scan", "finished")))
+
+    def test_ram_initial_requests_and_completed_transfers_are_separate(self):
+        final, = phases(RECORDS["radio-ram"], "pr_final")
+        self.assertEqual(final["ms"], 4361)
+        for kind, count in (("rrq", 9), ("wrq", 1)):
+            for key in ("in", "queued", "delivered"):
+                self.assertEqual(final[kind + "_" + key], count)
+            for key in ("pending", "stale", "mcfg"):
+                self.assertEqual(final[kind + "_" + key], 0)
+        self.assertEqual((final["wrq_check"], final["ram_check_written"]), (1, 1))
+        self.assertEqual((final["rrq_check"], final["ram_check_read"], final["foreign"]), (0, 0, 0))
+        self.assertEqual((final["rrq"], final["pr_opened"], final["completed"],
+                          final["stat_done"], final["active"]), (7, 7, 5, 1, 1))
+        self.assertEqual(final["rrq_in"], final["rrq"] + final["ram_denied"])
+        self.assertEqual(final["pr_opened"], final["completed"] + final["stat_done"] + final["active"])
+        # User-space counters include unsent DATA from the pending batch.
+        self.assertEqual((final["data_packets"], final["data_bytes"]), (25, 160214))
+        self.assertEqual((final["file_source"], final["hello_source"]), ("unknown", "unknown"))
+        self.assertTrue(all(type(v) is int for k, v in final.items()
+                            if k not in ("phase", "utc", "file_source", "hello_source")))
 
     def test_verifying_files_does_not_mean_delivering_them(self):
         record = RECORDS["radio-pr"]

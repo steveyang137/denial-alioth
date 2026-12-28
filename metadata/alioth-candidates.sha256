@@ -38,3 +38,8 @@ a69788219ee8a9db9d621f236938717a1b619445fe9109457841006cbf7a3ad9  out/alioth-x55
 6875ad9130f5aca1ba2e0427ecf26f647e85364e5304e4da5822f198013ecef2  out/alioth-x55-radio-tray-v1/alioth_sahara.ko
 92eb4e56a0f0ab71af0ddfeeb888ad55334a77d414fa2520d9c9ed1b70704ee7  out/alioth-x55-radio-tray-v1/alioth_x55_pci.ko
 6b66572718e939a9711645b7be83a38f7850bf8dc6cb9a022105cb4c192b975f  out/alioth-x55-radio-tray-v1/manifest.json
+f1ba4d3ef0ba6e7fcdca6d6736b53abe2e9efdecb284da4c74176b039f23dbd1  out/alioth-x55-radio-ram-v1/SHA256SUMS
+a7284c05e02387ca51e5fd14cc221640fb99c17b0e2e75747a1e9454fc711c67  out/alioth-x55-radio-ram-v1/alioth_ipcr.ko
+6875ad9130f5aca1ba2e0427ecf26f647e85364e5304e4da5822f198013ecef2  out/alioth-x55-radio-ram-v1/alioth_sahara.ko
+92eb4e56a0f0ab71af0ddfeeb888ad55334a77d414fa2520d9c9ed1b70704ee7  out/alioth-x55-radio-ram-v1/alioth_x55_pci.ko
+c85ccacdfff784dc4b8e93e87a98b5183f0e93f31be1e6c16aab1f2373c3b076  out/alioth-x55-radio-ram-v1/manifest.json

@@ -18,6 +18,7 @@ GROUPS = {
     "x55-radio-pr": ("alioth-x55-radio-pr-v1",),
     "x55-radio-iid3": ("alioth-x55-radio-iid3-v1",),
     "x55-radio-tray": ("alioth-x55-radio-tray-v1",),
+    "x55-radio-ram": ("alioth-x55-radio-ram-v1",),
 }
 
 

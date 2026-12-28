@@ -1,0 +1,333 @@
+--- a/alioth_ipcr.c
++++ b/alioth_ipcr.c
+@@ -56,7 +56,7 @@
+ {
+ 	if (r->transaction_status)
+ 		stop_link(r->transaction_status);
+-	kfree(r->buf_addr);
++	kfree_sensitive(r->buf_addr);
+ }
+ 
+ static void radio_dl(struct mhi_device *mdev, struct mhi_result *r)
+@@ -65,12 +65,16 @@
+ 	int rc;
+ 
+ 	if (r->transaction_status || r->bytes_xferd > RADIO_RX) {
++		if (r->buf_addr)
++			memzero_explicit(r->buf_addr, RADIO_RX);
+ 		stop_link(r->transaction_status);
+ 		return;
+ 	}
+ 	spin_lock_irqsave(&radio_lock, flags);
+-	if (handset != mdev || atomic_read(&fault))
++	if (handset != mdev || atomic_read(&fault)) {
++		memzero_explicit(r->buf_addr, r->bytes_xferd);
+ 		goto done;
++	}
+ 	rc = pr_route(mdev, r->buf_addr, r->bytes_xferd);
+ 	memzero_explicit(r->buf_addr, r->bytes_xferd);
+ 	if (!rc && !atomic_read(&fault))
+@@ -184,7 +188,10 @@
+ 	__ATTR(query, 0600, query_show, query_store);
+ static struct driver_attribute driver_attr_configuration =
+ 	__ATTR(configuration, 0600, configuration_show, configuration_store);
++static struct driver_attribute driver_attr_file_stats =
++	__ATTR(file_stats, 0400, file_stats_show, NULL);
+ static struct attribute *radio_attrs[] = {
++	&driver_attr_file_stats.attr,
+ 	&driver_attr_configuration.attr,
+ 	&driver_attr_link_status.attr, &driver_attr_query.attr, NULL
+ };
+--- a/pr-transport.h
++++ b/pr-transport.h
+@@ -10,9 +10,61 @@
+ #define PR_TX 8196
+ #define PR_PIECE 2000
+ 
++/* Count only traffic on this isolated endpoint. Never expose a node, port,
++ * file name, private length or payload through file_stats.
++ */
++struct pr_counts {
++	u32 arrived, queued, delivered, stale;
++	u32 mcfg, check;
++};
++
++struct pr_source {
++	u32 node;
++	bool seen, mixed;
++};
++
++static void pr_heard(struct pr_source *src, u32 node)
++{
++	if (!src->seen)
++		src->node = node;
++	else if (node != src->node)
++		src->mixed = true;
++	src->seen = true;
++}
++
++static u32 pr_relation(const struct pr_source *src, bool ready, u32 target)
++{
++	if (!src->seen)
++		return 0;
++	if (src->mixed)
++		return 3;
++	if (!ready)
++		return 4;
++	return src->node == target ? 1 : 2;
++}
++
++/* Compare the exact, case-sensitive filename including its terminating NUL.
++ * Only userspace validates options and holds the two volatile objects.
++ */
++static int pr_object(const u8 *p, u32 n)
++{
++	static const char mcfg[] = "/readwrite/mcfg.tmp";
++	static const char check[] = "/readwrite/server_check.txt";
++
++	if (n > 512)
++		return -1;
++	if (n >= 2 + sizeof(mcfg) && !memcmp(p + 2, mcfg, sizeof(mcfg)))
++		return 0;
++	if (n >= 2 + sizeof(check) && !memcmp(p + 2, check, sizeof(check)))
++		return 1;
++	return -1;
++}
++
+ struct pr_peer {
+ 	u32 node, port, local, unconfirmed;
+-	bool denied;
++	bool denied, writing, advanced;
++	u32 request_size;
++	u8 request[512];
+ };
+ 
+ struct pr_message {
+@@ -21,6 +73,9 @@
+ };
+ 
+ struct pr_router {
++	struct pr_counts rrq, wrq;
++	struct pr_source hello, requests, owners[2];
++	u32 foreign;
+ 	struct pr_peer peers[PR_MAX];
+ 	struct pr_message queue[PR_QUEUE];
+ 	u32 head, tail, serial, packets, total, notices;
+@@ -29,6 +84,29 @@
+ };
+ 
+ static struct pr_router files;
++
++/* Zero on disconnect, along with the queue and the session state. */
++static ssize_t file_stats_show(struct device_driver *drv, char *buf)
++{
++	const struct pr_counts *r = &files.rrq, *w = &files.wrq;
++	u32 target = 0, ports[SERVICES];
++	unsigned long flags;
++	bool ready;
++	int len;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	spin_lock_irqsave(&radio_lock, flags);
++	ready = ipcr_choose(&radio_state, &target, ports) == 1;
++	len = sysfs_emit(buf,
++		"%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
++		r->arrived, r->queued, r->delivered, r->stale, r->mcfg, r->check,
++		w->arrived, w->queued, w->delivered, w->stale, w->mcfg, w->check,
++		files.foreign, pr_relation(&files.hello, ready, target),
++		pr_relation(&files.requests, ready, target));
++	spin_unlock_irqrestore(&radio_lock, flags);
++	return len;
++}
+ 
+ static int pr_advertise(struct mhi_device *mdev, u32 node)
+ {
+@@ -85,24 +163,62 @@
+ 
+ static int pr_queue(struct mhi_device *mdev, const struct ipcr_frame *p)
+ {
++	struct pr_counts *count = NULL;
+ 	struct pr_message *msg;
+ 	struct pr_peer *peer;
+-	int i, which = -1, available = -1;
+-
+-	if (!files.notices || p->size < 2 || p->size > PR_RX ||
++	int object = -1, i, which = -1, available = -1;
++	bool initial = p->dest == PR_PORT;
++	u8 op;
++
++	if (p->size < 2 || p->body[0])
++		return 0;
++	op = p->body[1];
++	if (initial) {
++		if (op != 1 && op != 2)
++			return 0;
++		count = op == 1 ? &files.rrq : &files.wrq;
++		count->arrived++;
++		object = pr_object(p->body, p->size);
++		if (object == 0)
++			count->mcfg++;
++		if (object == 1)
++			count->check++;
++	}
++	if (!files.notices || p->size > PR_RX ||
+ 	    p->node == HOST_NODE || p->node == QRTR_NODE_BCAST ||
+-	    !p->port || p->port >= QRTR_PORT_CTRL || p->body[0])
+-		return 0;
++	    !p->port || p->port >= QRTR_PORT_CTRL)
++		return 0;
++	if (initial) {
++		pr_heard(&files.requests, p->node);
++		/* A different QRTR node can neither replace nor fetch a
++		 * volatile object. No request or data leaves this link.
++		 */
++		if (object >= 0) {
++			struct pr_source *owner = &files.owners[object];
++
++			if (owner->seen && owner->node != p->node) {
++				files.foreign++;
++				return 0;
++			}
++			if (op == 2)
++				pr_heard(owner, p->node);
++		}
++	}
+ 	for (i = 0; i < PR_MAX; i++) {
+ 		peer = &files.peers[i];
+ 		if (!peer->local && available < 0)
+ 			available = i;
+-		if (peer->local && peer->node == p->node && peer->port == p->port)
++		if (!peer->local || peer->node != p->node || peer->port != p->port)
++			continue;
++		/* An initial retransmission can reuse a token. A new request
++		 * never inherits the previous refusal or a soon-to-expire port.
++		 */
++		if (initial ? (!peer->advanced && peer->request_size == p->size &&
++			       !memcmp(peer->request, p->body, p->size)) :
++			      peer->local == p->dest)
+ 			which = i;
+ 	}
+-	if (p->dest == PR_PORT) {
+-		if (p->body[1] != 1 && p->body[1] != 2)
+-			return 0;
++	if (initial) {
+ 		if (which < 0) {
+ 			if (available < 0 || files.serial >= 8192)
+ 				return -ENOSPC;
+@@ -111,12 +227,20 @@
+ 			peer->node = p->node;
+ 			peer->port = p->port;
+ 			peer->local = PR_PORT + ++files.serial;
++			peer->denied = op == 2 && object < 0;
++			peer->writing = op == 2 && object >= 0;
++			if (p->size <= sizeof(peer->request)) {
++				peer->request_size = p->size;
++				memcpy(peer->request, p->body, p->size);
++			}
+ 		}
+-		if (p->body[1] == 2)
+-			files.peers[which].denied = true;
+-	} else if (which < 0 || files.peers[which].local != p->dest ||
+-		   (p->body[1] != 4 && p->body[1] != 5)) {
+-		return 0;
++	} else {
++		if (which < 0)
++			return 0;
++		peer = &files.peers[which];
++		if (op != 5 && (peer->denied || op != (peer->writing ? 3 : 4)))
++			return 0;
++		peer->advanced = true;
+ 	}
+ 	if (files.tail - files.head >= PR_QUEUE)
+ 		return -ENOSPC;
+@@ -125,6 +249,8 @@
+ 	msg->len = p->size + 1;
+ 	msg->payload[0] = which + 1;
+ 	memcpy(msg->payload + 1, p->body, p->size);
++	if (count)
++		count->queued++;
+ 	return pr_ack(mdev, p);
+ }
+ 
+@@ -147,8 +273,10 @@
+ 	rc = ipcr_receive(&radio_state, buf, size, wire);
+ 	if (rc > 0)
+ 		rc = transmit(mdev, wire, rc);
+-	if (!rc && radio_state.hellos != hellos)
++	if (!rc && radio_state.hellos != hellos) {
++		pr_heard(&files.hello, p.node);
+ 		rc = pr_advertise(mdev, p.node);
++	}
+ 	return rc;
+ }
+ 
+@@ -164,12 +292,18 @@
+ 		len = -ENODEV;
+ 	else while (files.head != files.tail) {
+ 		struct pr_message *msg = &files.queue[files.head++ % PR_QUEUE];
++		struct pr_counts *count = msg->payload[2] == 1 ? &files.rrq :
++			msg->payload[2] == 2 ? &files.wrq : NULL;
+ 
+ 		/* A released token may since have been assigned a new port. */
+ 		if (files.peers[msg->payload[0] - 1].local == msg->local) {
+ 			bin2hex(buf, msg->payload, msg->len);
+ 			len = 2 * msg->len;
+ 			buf[len++] = '\n';
++			if (count)
++				count->delivered++;
++		} else if (count) {
++			count->stale++;
+ 		}
+ 		memzero_explicit(msg, sizeof(*msg));
+ 		if (len > 0)
+@@ -182,7 +316,7 @@
+ /* The sysfs control file is page sized. One write submits a fragment:
+  * token, flags, little-endian offset, payload, encoded as hex and LF.
+  * 0 releases the session, 1 continues, 2 finishes one TFTP datagram.
+- * Never send a partial datagram. Only DATA, ERROR and OACK are possible.
++ * Never send a partial datagram. ACK is valid only for the two RAM writes.
+  */
+ static int pr_submit(struct mhi_device *mdev, u8 *q, u32 n)
+ {
+@@ -203,7 +337,7 @@
+ 	if (!q[1]) {
+ 		if (n != 4 || offset || files.buffered)
+ 			return -EINVAL;
+-		memset(peer, 0, sizeof(*peer));
++		memzero_explicit(peer, sizeof(*peer));
+ 		return 0;
+ 	}
+ 	if (offset != files.buffered || (offset && files.token != id) ||
+@@ -217,7 +351,9 @@
+ 		return 0;
+ 	}
+ 	op = files.block[1];
+-	if (size < 4 || files.block[0] || (op != 3 && op != 5 && op != 6) ||
++	if (size < 4 || files.block[0] ||
++	    (op != 5 && op != 6 && op != (peer->writing ? 4 : 3)) ||
++	    (op == 4 && size != 4) ||
+ 	    (peer->denied && op != 5) || (op != 3 && size > 256))
+ 		return -EPERM;
+ 	if (files.packets >= 100000 || files.total + size > 128U * 1024 * 1024)
+@@ -236,9 +372,11 @@
+ 	memcpy(wire + 32, files.block, size);
+ 	rc = mhi_queue_buf(mdev, DMA_TO_DEVICE, wire, bytes, MHI_EOT);
+ 	if (rc) {
+-		kfree(wire);
++		kfree_sensitive(wire);
+ 		return rc;
+ 	}
++	if (op == 5)
++		peer->advanced = true;
+ 	peer->unconfirmed++;
+ 	files.packets++;
+ 	files.total += size;
+@@ -290,6 +428,6 @@
+ put:
+ 	put_device(dev);
+ done:
+-	kfree(q);
++	kfree_sensitive(q);
+ 	return rc ? rc : (ssize_t)n;
+ }
