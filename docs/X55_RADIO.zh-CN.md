@@ -1,8 +1,8 @@
 # Redmi K40 无卡试验记录
 
-**2026-12-28，外置 X55M 已通过 Linux 读出两个物理卡槽均为空。实际插卡识别和搜网仍未验证。** 主机收到 58 份与事务匹配的 QMI 回复，三轮中工作模式始终为 `offline`。物理空槽信息和逻辑卡错误需要分别显示。日用系统仍关闭 PCIe2，不能通过这套试验驱动上网。
+**2026-12-28，K40 已经通过双空槽检查。首次请求开启无线电时，X55M 返回 `52 DEVICE_NOT_READY`。** 四轮无卡试验共收到 77 份匹配的 QMI 回复。所有工作模式读数都是 `offline`。未取得有效信号读数，未发出搜网请求。日用 B 槽已恢复，PCIe2 关闭。
 
-## 三次独立的临时启动
+## 独立的临时启动
 
 同一台国行 K40，两个卡槽均由机主取空。每次均使用此前[进入 AMSS 的内存镜像](X55_START.zh-CN.md)，从执行 PCI 模块加载命令前开始计时。时间为手机单调时钟第一次采到该结果的时刻，包含调度与采样延迟。AMSS 列要求运行态、执行环境事件、传输完成记录以及运行和控制通道都符合预期。服务列要求唯一的目标节点同时有 UIM、DMS、NAS。两列均满足稳定时间后才会发查询。
 
@@ -11,12 +11,13 @@
 | [07:51:30](../tests/fixtures/k40-x55-radio.json) | 未提供 | 2.548 秒 | 34.633 秒 | 16/16 | 没有文件服务 |
 | [08:16:26](../tests/fixtures/k40-x55-radio-pr.json) | `0x301` | 2.463 秒 | 34.597 秒 | 21/21 | 读取 0 次，拒绝 0 次 |
 | [08:28:54](../tests/fixtures/k40-x55-radio-iid3.json) | `0x003` | 2.520 秒 | 3.650 秒 | 21/21 | 读取 0 次，拒绝 15 次写请求 |
+| [10:02:02](../tests/fixtures/k40-x55-radio-tray.json) | `0x003`，复核空托盘 | 2.510 秒 | 3.578 秒 | 19/19 | 读取 0 次，拒绝 15 次写请求 |
 
-首次只查逻辑卡状态。后两次增加物理卡槽查询、离线原因解码和只读文件服务。第三次相对第二次只更改了文件服务公告中的 32 位实例字段，仍使用同样的 PCI 和 Sahara 模块。[手机端程序](../cellular/radio/bundle_iid3.py)只替换了控制模块的预期摘要。[构建脚本](../cellular/radio/build_iid3.py)先核对前版实际编译的四份控制模块源码，再改变 `pr-transport.h` 中的一行。52 字节公告只有偏移 40、41 的字节发生变化。[回放](../tests/test_alioth_cellular_radio_iid3.py)逐字段对照公告，覆盖收到请求、拒绝写入和流控。
+首次只查逻辑卡状态。从第二次起增加物理卡槽查询、离线原因解码和只读文件服务。第三次相对第二次只更改了文件服务公告中的 32 位实例字段，仍使用同样的 PCI 和 Sahara 模块。[手机端程序](../cellular/radio/bundle_iid3.py)只替换了控制模块的预期摘要。[构建脚本](../cellular/radio/build_iid3.py)先核对前版实际编译的四份控制模块源码，再改变 `pr-transport.h` 中的一行。52 字节公告只有偏移 40、41 的字节发生变化。[回放](../tests/test_alioth_cellular_radio_iid3.py)逐字段对照公告，覆盖收到请求、拒绝写入和流控。
 
-最后两轮的服务到齐时间相差 **30.947 秒**，AMSS 时间只相差 57 毫秒。这是各一次实测。没有测量冷启动成功率，也不能由此推断开启了射频或加载了运营商配置。
+第二、三轮的服务到齐时间相差 **30.947 秒**，AMSS 时间只相差 57 毫秒。这是各一次实测。没有测量冷启动成功率，也不能由此推断开启了射频或加载了运营商配置。
 
-## 卡槽、工作模式和信号
+## 前三轮的卡槽、工作模式和信号
 
 | 项目 | 读到的结果 | 结论边界 |
 | --- | --- | --- |
@@ -29,25 +30,41 @@
 
 [libqmi 的物理卡枚举](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/libqmi-glib/qmi-enums-uim.h#L470-L485)把未知、空槽和有卡分开。[逻辑卡错误](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/libqmi-glib/qmi-enums-uim.h#L251-L258)中的 `no_atr` 表示没收到卡的复位应答。按 [ETSI TS 102 221 第 6.2 节](https://www.etsi.org/deliver/etsi_ts/102200_102299/102221/17.04.00_60/ts_102221v170400p.pdf#page=36)，这是通信阶段的观测，原因可能不止一种。读取物理空槽不应依赖这个错误值。错误 74 表示[请求的信息不可用](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/libqmi-glib/qmi-errors.h#L296-L311)。
 
-[后两轮的试验程序](../cellular/radio/pr_probe.py)与[内核检查](../cellular/radio/pr-gates.h)都要求连续两组逻辑卡、物理槽和工作模式满足条件。状态未知、无 ATR 或限制标志都不能用于放行。`empty_confirmed` 在这里表示完整的联合判据，物理槽结论单独看 `phase=physical`。正常开启请求上限为一次。即使应答成功，也须重新采样并确认在线，才能尝试一次搜网。详见 [QMI 数据格式](../cellular/radio/QMI.zh-CN.md)和[补充判据](../cellular/radio/REASONS.zh-CN.md)。
+[第二、三轮的试验程序](../cellular/radio/pr_probe.py)与[内核检查](../cellular/radio/pr-gates.h)都要求连续两组逻辑卡、物理槽和工作模式满足条件。状态未知、无 ATR 或限制标志都不能用于放行。`empty_confirmed` 在这里表示完整的联合判据，物理槽结论单独看 `phase=physical`。正常开启请求上限为一次。即使应答成功，也须重新采样并确认在线，才能尝试一次搜网。详见 [QMI 数据格式](../cellular/radio/QMI.zh-CN.md)和[补充判据](../cellular/radio/REASONS.zh-CN.md)。
+
+## 第四轮首次请求在线
+
+[内核补丁](../cellular/radio/empty-tray.patch)和[手机端程序](../cellular/radio/tray_probe.py)分别判断逻辑卡状态是否与空槽相容。两项都须有效、没有应用，每项只能是空卡或卡级 `error` 且原因为 `no_atr`。仍须在同一组查询中读到两个物理槽明确为空，并复核工作模式。两组连续成立、未注册、基带未报告故障或限制后，才允许请求一次正常开启无线电。初次请求的结果不替代后续模式读数。
+
+| 从加载开始计时 | 观测 |
+| --- | --- |
+| 7.614 至 7.647 秒、9.680 至 9.706 秒 | 两组均为逻辑双 `no_atr`、物理双空、模式 `offline` |
+| 9.718 秒 | NAS 未注册，没有报告制式 |
+| 9.728 秒 | 事务 8，唯一一次 DMS `0x002e` 在线请求返回 [52，设备尚未就绪](https://www.freedesktop.org/software/libqmi/libqmi-glib/latest/error.ProtocolError.html) |
+| 11.853 秒、17.119 秒 | 复核两次双空，模式仍为 `offline`。没有重试或发起搜网 |
+| 17.207 至 18.534 秒 | 两次信号查询报 74，两次强度查询无有效值。仍未注册 |
+
+[另一份 K40 移植记录](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/README.md#L49-L53)在已能读 SIM 时也遇到同一错误 `0x34`（十进制 52）。本机未插卡，无法确定是否存在共同原因。第 12.560 秒才观察到第 15 次写请求被拒的计数，晚于在线请求的回复。日志按间隔汇总，计数时间不能充当最后一条请求的精确时间，也无法判定配置加载是否结束。
+
+[延时对照](../cellular/radio/bundle_tray.py)只将首次采样最早时间移至第 45 秒，跨过前两轮 34.6 秒左右才发现控制服务的时间点。等待期间继续检查 USB、温度、基带和文件服务，之后重新取得空槽和模式证据。45 秒是用来检验是否请求过早的取样点，没有厂商就绪保证。
 
 ## 为什么更改文件服务公告
 
 [同板实现](https://github.com/qianxiao1234/alioth-mainline/blob/c15090c264703e5777f3865605e6abfe1f2d498a/alioth/tqftpserv-sdx55/tqftpserv.c#L958-L966)按版本 1、实例 3 公布服务 4096。[libqrtr](https://github.com/linux-msm/qrtr/blob/master/lib/qrtr.c#L97-L111)将两者组合为 `(instance << 8) | version`，得到 `0x301`。[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/blob/4c52c8bc8f8bd23a0e31dcd944a15f838777c3e2/tqftpserv-sdx55/tqftpserv.c#L977-L983)使用版本 3、实例 0，[小米 Psyche](https://github.com/C4i-0825/psyche-hmos/blob/1b1540573278b62d9cedaa7a54ad96554d33c4a9/tools/psyche_tqftpserv.c#L33-L38)也使用完整字段值 `0x003`。第三轮只公布后一种取值。
 
-两轮均在手机本地只读核对了当前槽 `image/modem_pr` 的 338 个文件，共 38,698,738 字节。[只读文件服务](../cellular/radio/PR_SERVICE.zh-CN.md)先累计读取请求 `rrq`，再判断路径与权限。拒绝计数既可能包含写请求，也可能包含越界读取。第三轮 `rrq=0`、`denied=15`，所以可辨认出 15 次写请求，可能包含重复请求。驱动和用户态均拒绝写入。没有记录文件名、内容或对端地址，无法判断请求目标、用途或相互关系。两轮 `pr_opened`、`data_bytes` 和 `completed` 都为 0。
+从第二轮起均在手机本地只读核对了当前槽 `image/modem_pr` 的 338 个文件，共 38,698,738 字节。[只读文件服务](../cellular/radio/PR_SERVICE.zh-CN.md)先累计读取请求 `rrq`，再判断路径与权限。拒绝计数既可能包含写请求，也可能包含越界读取。第三、四轮均为 `rrq=0`、`denied=15`，每轮可辨认出 15 次写请求，可能包含重复请求。驱动和用户态均拒绝写入。没有记录文件名、内容或对端地址，无法判断请求目标、用途或相互关系。各轮文件服务的 `pr_opened`、`data_bytes` 和 `completed` 都为 0。
 
-这说明第三轮公告后确实发生过文件服务通信，尚无证据表明基带取用了 `modem_pr` 中任何配置。仅凭这些统计无法确定工作模式为何离线。后续应先在有条件时独立验证插卡识别，保留原有写保护和联网条件。
+[魅族 18X](https://github.com/meizu-m2172-mainline/tqftpserv/commit/43ecec1b5dcf28fdf06fd5dc5c1b37686a9384a4)与[小米 Apollo](https://github.com/royka1/Xiaomi-Apollo-pmOS-packages/commit/f41dac918bf66049e2ad2340d15a475e953591ea)的 SDX55M 移植曾记录过配置文件读取失败伴随错误 52。本机已能与文件服务通信，但没有观察到任何读请求。不能据此断定离线由缺少配置、拒绝写入或空槽引起。
 
 ## 运行边界和恢复
 
-- 独立的 [IPCR 客户端](../cellular/radio/alioth_ipcr.c)只绑定设备树和板型匹配的试验通道 20/21。没有加入系统 QRTR、创建移动数据通道或启动 ModemManager。文件服务的只读限制不代表整个试验只有读操作，后两版另有受条件约束的无线电请求。
+- 独立的 [IPCR 客户端](../cellular/radio/alioth_ipcr.c)只绑定设备树和板型匹配的试验通道 20/21。没有加入系统 QRTR、创建移动数据通道或启动 ModemManager。文件服务的只读限制不代表整个试验只有读操作，从第二版起另有受条件约束的无线电请求。
 - 本机 EFS 与 DDR 副本限于手机上的受限内存，未传回电脑、未解析身份或写回。文件服务仅可读取[核对过的原厂文件](../cellular/radio/PR_FILES.zh-CN.md)。公开记录只含阶段、计数、状态、供电和公共构建或文件集合摘要，不保留原始 QMI 报文。没有独立测量射频活动。
-- 三次均已恢复固件查找路径并卸载临时目录，再正常重启。分别于 07:54:40、08:19:20、08:31:19 UTC 核实日用 B 槽、power4、`boot_b` 起始 30,085,120 字节的摘要、120 Hz initramfs、PCIe2 关闭、试验目录和模块均不存在。未刷分区或切槽。没有将实验驱动安装到日用系统。
+- 每次均已恢复固件查找路径并卸载临时目录，再正常重启。分别于 07:54:40、08:19:20、08:31:19、10:04:28 UTC 核实日用 B 槽、power4、`boot_b` 起始 30,085,120 字节的摘要、120 Hz initramfs、PCIe2 关闭、试验目录和模块均不存在。未刷分区或切槽。没有将实验驱动安装到日用系统。
 
 ## 从源码复核
 
-Linux 主机上只需 Python 3.11 或更新版本、C 编译器、Linux UAPI 头文件和 GNU patch。下面两条命令不会连接手机。第一条运行可移植的主机测试，第二条只核对三轮记录与实际源码、候选摘要及恢复证据。
+Linux 主机上只需 Python 3.11 或更新版本、C 编译器、Linux UAPI 头文件和 GNU patch。下面两条命令不会连接手机。第一条运行可移植的主机测试，第二条只核对各轮记录与实际源码、候选摘要及恢复证据。
 
 ```sh
 python3 -IB scripts/test-alioth-x55-source.py
@@ -57,7 +74,7 @@ python3 -IB tests/test_alioth_cellular_radio_record.py -v
 以下步骤仅适用于已有锁定的两套 Linux 7.2.0 内核树、工具链、镜像、参考件和 ARM64 虚拟机缓存的完整工作区。每个控制模块变体分别在两份内核上构建，使用日用和重编的 MHI 核心各回放一次。虚拟机无盘、无网、没有手机直通，合成回放无法代替实机验收。
 
 ```sh
-python3 -IB scripts/verify-alioth-candidates.py x55-radio x55-radio-pr x55-radio-iid3
-unshare --user --map-current-user --net -- python3 -IB cellular/radio/build_iid3.py --check
+python3 -IB scripts/verify-alioth-candidates.py x55-radio x55-radio-pr x55-radio-iid3 x55-radio-tray
+unshare --user --map-current-user --net -- python3 -IB cellular/radio/build_tray.py --check
 unshare --user --map-current-user --net -- env ALIOTH_X55_E2E=1 python3 -IB -Werror -m unittest discover -s tests -p 'test_alioth_cellular_radio*.py' -v
 ```

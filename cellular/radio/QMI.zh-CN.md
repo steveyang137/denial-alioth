@@ -18,6 +18,12 @@
 - **信号**。用整数 dBm 表示有效的 RSSI 和 RSRP。本试验保守地只接受 −125 < RSSI < −30 和 −140 ≤ RSRP ≤ −44。参考 [ModemManager 1.24.2 的信号处理](https://github.com/linux-mobile-broadband/ModemManager/blob/1.24.2/src/mm-broadband-modem-qmi.c#L1251-L1368)，这里把 RSSI 过滤范围统一用于各制式。边界外的真实弱信号也可能被忽略。空字典表示没有通过校验的读数。RSRQ 和 SNR 不作为接收功率。旧接口的无符号 RSSI 幅值需要取负，[qmicli 的 5G 无效值与旧接口处理](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/qmicli/qmicli-nas.c#L489-L703)可供对照。
 - **搜索**。`count` 是返回的网络信息条目数，同一运营商可能重复。只保留制式集合，跳过网络代码、状态标记和名称内容。没有条目字段时 `count` 为 `None`，明确返回空列表才是零。若附有搜索状态，只有成功才保留结果。中止、链路失败或未知状态均丢弃部分列表。固件未附搜索状态时另标 `unreported`。超时和 QMI 失败不能算作零条结果。参考 [qmicli 标准网络搜索](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/qmicli/qmicli-nas.c#L4630-L4648)，它允许省略网络制式筛选参数。
 
+## 无卡搜网结果的解释
+
+从 [radio-tray](tray_probe.py) 起，先后各读一次信号和强度，在此期间按条件尝试一次标准 [NAS Network Scan](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L628-L694)。`count` 是返回的网络条目数，同一运营商可能出现多次。`radios` 仅列出已识别的制式。缺失或没有识别出的制式记作 `unreported`。缺少条目数组或条目数为零却有非空制式数组时，记作 `inconsistent`，计数留空。超时、失败、超过驱动单条回复 2047 字节上限等情况都不表示零覆盖。普通阻塞式搜网不能保证发现 5G，参见 [ModemManager 的说明](https://github.com/linux-mobile-broadband/ModemManager/blob/main/src/mm-shared-qmi.c#L4801-L4815)。
+
+功率只取独立测量消息报告的有效 dBm 字段。`readings=0` 表示没有可用读数。新版对 `0x004f` 的 TD-SCDMA 单字节字段 `0x15` 按 [qmicli 的 RSCP 解释](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/src/qmicli/qmicli-nas.c#L518-L585)，不再记作 RSSI。旧版本源码和摘要保留以便复查。
+
 ## 离线复核
 
 消息号与字段布局核对了 libqmi 1.38.0 的 [UIM](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-uim.json#L19-L92)、[DMS](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-dms.json#L448-L465)、[NAS 强度及网络搜索](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L505-L678)、[NAS 注册状态](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L731-L759)和 [NAS 信号](https://github.com/linux-mobile-broadband/libqmi/blob/1.38.0/data/qmi-service-nas.json#L3777-L3869)定义。

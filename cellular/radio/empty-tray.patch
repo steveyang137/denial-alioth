@@ -1,0 +1,36 @@
+--- a/ipcr-wire.h
++++ b/ipcr-wire.h
+@@ -195,9 +195,10 @@
+ 	return 0;
+ }
+ 
+-/* Check the two scan prerequisites again in the driver. The UIM service
+- * reports a variable-length app list for a present card. We only accept a
+- * nonempty array in which every entry is absent and has zero applications.
++/* Logical status alone cannot establish physical absence. A card-level
++ * NO_ATR with no applications permits the next observation in pr_after().
++ * Both physical slots must still report absent in each complete sample.
++ * Preserve the modem's original logical status in the reply.
+  */
+ static bool ipcr_prereq(const u8 *b, u32 n, bool card)
+ {
+@@ -219,12 +220,16 @@
+ 				return false;
+ 			ok = true;
+ 		} else if (card && tag == 0x10) {
+-			if (seen || len < 15 || len > 21 || len != 9 + 6U * b[off + 8])
++			if (seen || len != 21 || b[off + 8] != 2)
+ 				return false;
+ 			count = b[off + 8];
+-			for (pos = 9; pos < len; pos += 6)
+-				if (b[off + pos] || b[off + pos + 5])
++			for (pos = 9; pos < len; pos += 6) {
++				const u8 *entry = b + off + pos;
++				bool no_atr = entry[0] == 2 && entry[4] == 3;
++
++				if (entry[5] || (entry[0] != 0 && !no_atr))
+ 					return false;
++			}
+ 			seen = true;
+ 		} else if (card && tag == 0x12) {
+ 			if (valid || len < 2 || len > 3 || b[off] + 1U != len)

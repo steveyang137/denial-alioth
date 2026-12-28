@@ -14,6 +14,7 @@ LIBRARIES = {
     "radio": ("bundle.py", "radio_library"),
     "radio-pr": ("bundle_pr.py", "pr_library"),
     "radio-iid3": ("bundle_iid3.py", "iid3_library"),
+    "radio-tray": ("bundle_tray.py", "tray_library"),
 }
 RECORDS = {
     name: json.loads((FIXTURES / f"k40-x55-{name}.json").read_text())
@@ -82,13 +83,15 @@ class RadioRecords(unittest.TestCase):
             self.assertGreaterEqual(mission["stable_ms"], 2000)
             services = phases(record, "ipcr")
             ready = next(r for r in services if r["services"] == 7 and r["target"] == 1)
-            self.assertEqual(ready["ms"], {"radio": 34633, "radio-pr": 34597, "radio-iid3": 3650}[name])
-            self.assertEqual((ready["sent"], ready["hello"], ready["announcements"]), (0, 2, 61))
+            timings = {"radio": (34633, 61), "radio-pr": (34597, 61),
+                       "radio-iid3": (3650, 61), "radio-tray": (3578, 52)}
+            self.assertEqual((ready["ms"], ready["announcements"]), timings[name])
+            self.assertEqual((ready["sent"], ready["hello"]), (0, 2))
             first = phases(record, "card")[0]["ms"]
             self.assertLess(mission["ms"], first)
             self.assertGreaterEqual(first - ready["ms"], 1000)
             # With raw IID 3, the services appeared before the stability timer expired.
-            self.assertEqual(mission["ms"] > ready["ms"], name == "radio-iid3")
+            self.assertEqual(mission["ms"] > ready["ms"], name in ("radio-iid3", "radio-tray"))
 
     def test_transactions_have_replies_even_when_information_is_unavailable(self):
         for name, record in RECORDS.items():
@@ -96,6 +99,8 @@ class RadioRecords(unittest.TestCase):
             expected = {"card": 5, "mode": 5, "serving": 2, "signal": 2, "strength": 2}
             if name != "radio":
                 expected["physical"] = 5
+            if name == "radio-tray":
+                expected.update(card=4, physical=4, mode=4, enable=1)
             self.assertEqual(Counter(r["phase"] for r in queries), expected)
             self.assertEqual([q["txn"] for q in queries], list(range(1, len(queries) + 1)))
             end, = phases(record, "finished")
@@ -104,13 +109,16 @@ class RadioRecords(unittest.TestCase):
             for q in queries:
                 if q["phase"] == "signal":
                     self.assertEqual((q["result"], q["error"]), ("qmi_error", 74))
+                elif q["phase"] == "enable":
+                    self.assertEqual((q["result"], q["error"]), ("qmi_error", 52))
                 else:
                     self.assertEqual(q["result"], "ok")
             for q in phases(record, "mode"):
                 self.assertEqual(q["mode"], "offline")
                 self.assertFalse({"hardware_restricted", "offline_reason", "reason_bits_set"} & q.keys())
             for q in phases(record, "serving"):
-                self.assertEqual((q["registration"], q["radios"]), ("not_registered", "none"))
+                missing = "unreported" if name == "radio-tray" else "none"
+                self.assertEqual((q["registration"], q["radios"]), ("not_registered", missing))
             for q in phases(record, "strength"):
                 self.assertEqual(q["readings"], 0)
             self.assertFalse(end["received_power"])
@@ -127,10 +135,36 @@ class RadioRecords(unittest.TestCase):
                 state = "unknown" if name == "radio-iid3" and number == 0 else "absent"
                 self.assertEqual((q["reported"], q["card0"], q["card1"]), (2, state, state))
             skipped, = phases(record, "skipped")
-            self.assertEqual((skipped["kind"], skipped["reason"]), ("scan", "unconfirmed_empty"))
+            attempt = name == "radio-tray"
+            self.assertEqual((skipped["kind"], skipped["reason"]),
+                             ("scan", "enable_failed" if attempt else "unconfirmed_empty"))
             end, = phases(record, "finished")
-            self.assertFalse(end["empty_confirmed"] or end["scan_sent"] or end.get("enable_sent"))
-            self.assertFalse(phases(record, "scan") or phases(record, "enable"))
+            self.assertIs(end["empty_confirmed"], attempt)
+            self.assertIs(end.get("enable_sent", False), attempt)
+            self.assertEqual(len(phases(record, "enable")), int(attempt))
+            self.assertFalse(phases(record, "scan") or end["scan_sent"])
+
+    def test_early_enable_device_not_ready_with_fresh_empty_slots(self):
+        record = RECORDS["radio-tray"]
+        old = RECORDS["radio-iid3"]
+        self.assertEqual(record["ram_image_sha256"], old["ram_image_sha256"])
+        changed = [k for k, v in old["modules_sha256"].items() if record["modules_sha256"][k] != v]
+        self.assertEqual(changed, ["alioth_ipcr.ko"])
+        txns = [r for r in record["reports"] if "txn" in r]
+        group = ["card", "physical", "mode"]
+        self.assertEqual([r["phase"] for r in txns],
+                         group * 2 + ["serving", "enable"] + group * 2 +
+                         ["signal", "strength", "serving", "signal", "strength"])
+        for card in phases(record, "card"):
+            self.assertIs(card["compatible"], True)
+        self.assertGreaterEqual(txns[3]["ms"] - txns[2]["ms"], 2000)
+        self.assertGreaterEqual(txns[0]["ms"] - phases(record, "mission")[0]["ms"], 3000)
+        self.assertEqual((txns[7]["ms"], txns[7]["error"]), (9728, 52))
+        last = phases(record, "pr")[-1]
+        self.assertEqual((last["ms"], last["denied"]), (12560, 15))
+        final, = phases(record, "pr_final")
+        self.assertEqual((final["denied"], final["rrq"], final["data_bytes"]), (15, 0, 0))
+        self.assertGreater(last["ms"], txns[7]["ms"])
 
     def test_verifying_files_does_not_mean_delivering_them(self):
         record = RECORDS["radio-pr"]
