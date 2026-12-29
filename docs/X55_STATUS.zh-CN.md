@@ -37,4 +37,6 @@ flutter pub get --offline
 flutter test --no-pub --concurrency=1
 ```
 
-[准备工具](../desktop-signal-v0712/test/fixture.py)校验原始文件，在临时副本上单独应用信号格补丁，提取实际绘制逻辑与状态行，使用模拟的电池、网络服务及显示器接口。18 项测试覆盖[信号格和叉标像素、不可用标志、休眠、显示优先级](../desktop-signal-v0712/test/marks_test.dart)及[过期、异步撤销和读数范围](../desktop-signal-v0712/test/reading_test.dart)。手机实测与模拟测试分别记录，见[第十轮](X55_RADIO.zh-CN.md#第十轮信号格)。
+[准备工具](../desktop-signal-v0712/test/fixture.py)校验原始文件，在临时副本上单独应用信号格补丁，提取实际绘制逻辑与状态行，使用模拟的电池、网络服务及显示器接口。20 项测试覆盖[信号格和叉标像素、不可用标志、休眠、显示优先级](../desktop-signal-v0712/test/marks_test.dart)及[过期、异步撤销和读数范围](../desktop-signal-v0712/test/reading_test.dart)。
+
+其中两项按[第十轮记录](X55_RADIO.zh-CN.md#第十轮信号格)的相对时序分别回放状态栏与锁屏。两次 −90 dBm 读数间隔 8.126 秒。第一条已过期时，第二条仍应显示带叉的 3/4 格。撤回后，下一个轮询周期应恢复暗格与感叹号。像素取自离线测试的绘制结果，手机端只核对两次绘制回执。

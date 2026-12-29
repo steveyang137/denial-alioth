@@ -214,6 +214,71 @@ void main() {
     },
   );
 
+  // Tenth K40 trial, times relative to module load in k40-x55-radio-status.json.
+  // Use that same origin for the simulated boot clock. The timer queue and
+  // the reader must see time advance together between the two publications.
+  for (final row in [bar, lock]) {
+    testWidgets(
+      'K40 8.126 s sample interval, hold and withdrawal on ${row.runtimeType}',
+      (tester) async {
+        final probe = Probe()
+          ..permitted = true
+          ..raw = ''
+          ..uptime = 81000;
+
+        Future<void> advanceTo(int ms) async {
+          expect(ms, greaterThanOrEqualTo(probe.uptime));
+          while (probe.uptime < ms) {
+            final step = (ms - probe.uptime).clamp(1, 100).toInt();
+            probe.uptime += step;
+            await tester.pump(Duration(milliseconds: step));
+            await tester.pump();
+          }
+        }
+
+        await show(
+          tester,
+          probe.app(
+            marks: RepaintBoundary(key: _rowKey, child: row),
+          ),
+        );
+        expect(probe.receipts, isEmpty);
+        await verifyInk(tester, 0, unavailable: true);
+
+        await advanceTo(81922);
+        probe.raw = 'X55v1 1 81920 no-sim searching lte -90\n';
+        await advanceTo(82000);
+        await verifyInk(tester, 3);
+        expect(probe.receipts, ['alioth-x55-drawn-1-81920-3']);
+
+        // The second sample is withheld until the strength check completes.
+        await advanceTo(90048);
+        expect(signal(tester).x55!.reading.sequence, 1);
+        await advanceTo(90064);
+        probe.raw = 'X55v1 2 90040 no-sim searching lte -90\n';
+        await advanceTo(91000);
+        await verifyInk(tester, 3);
+        expect(probe.receipts, [
+          'alioth-x55-drawn-1-81920-3',
+          'alioth-x55-drawn-2-90040-3',
+        ]);
+
+        // The first sample has long expired by the end of the second hold.
+        await advanceTo(98063);
+        await verifyInk(tester, 3);
+        await advanceTo(98084);
+        probe.raw = '';
+        await advanceTo(99000);
+        expect(signal(tester).x55, isNull);
+        expect(signal(tester).mark, CellularMark.unavailable);
+        expect(probe.receipts.length, 2);
+        expect(probe.wakeCount, 1);
+        await verifyInk(tester, 0, unavailable: true);
+        await remove(tester);
+      },
+    );
+  }
+
   testWidgets('a built offstage row cannot acknowledge an unseen measurement', (
     tester,
   ) async {
