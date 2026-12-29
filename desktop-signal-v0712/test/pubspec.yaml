@@ -1,0 +1,11 @@
+name: alioth_signal_test
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_riverpod: 3.3.2
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

@@ -1,0 +1,182 @@
+--- a/plugins/denial_desktop/lib/src/widgets/shade/status_glyphs.dart
++++ b/plugins/denial_desktop/lib/src/widgets/shade/status_glyphs.dart
+@@ -4,6 +4,7 @@
+ import 'package:flutter/rendering.dart';
+ 
+ import 'shade_live_scope.dart';
++import 'x55_status.dart';
+ 
+ import 'package:flutter/widgets.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+@@ -358,7 +359,7 @@
+   /// Registered: the lit bars are the signal, none lit is no signal.
+   bars,
+ 
+-  /// The SIM is there but no network took it: searching, or no service.
++  /// Unregistered. The no-SIM trial may still have fresh LTE measurements.
+   noService,
+ 
+   /// The SIM waits for its PIN or PUK.
+@@ -368,18 +369,20 @@
+   unavailable,
+ }
+ 
+-/// Four rising bars, lit up to [level], the rest dimmed. A state without a
+-/// signal dims every bar and marks the empty corner above the short ones.
++/// Four rising bars, lit up to [level], the rest dimmed. A badge marks
++/// unavailable or unregistered service independently of measured power.
+ class SignalGlyph extends StatelessWidget {
+   const SignalGlyph({
+     super.key,
+     this.mark = CellularMark.bars,
++    this.x55,
+     this.level = 0,
+     this.height = _grid,
+     this.color,
+   });
+ 
+   final CellularMark mark;
++  final X55Sample? x55;
+ 
+   /// Lit bars, 0 to 4.
+   final int level;
+@@ -389,7 +392,9 @@
+   /// Quarters of a strength percentage, as Wi-Fi rounds its own.
+   static int levelOf(int strength) => (strength.clamp(0, 100) / 25).ceil();
+ 
+-  bool get active => mark == CellularMark.bars;
++  bool get active =>
++      mark == CellularMark.bars ||
++      (mark == CellularMark.noService && x55 != null);
+ 
+   @override
+   Widget build(BuildContext context) {
+@@ -398,6 +403,7 @@
+       size: Size(height * _signalWidth / _grid, height),
+       painter: _SignalPainter(
+         mark: mark,
++        x55: x55,
+         level: active ? level.clamp(0, 4) : 0,
+         color: foreground,
+       ),
+@@ -408,11 +414,13 @@
+ class _SignalPainter extends CustomPainter {
+   const _SignalPainter({
+     required this.mark,
++    required this.x55,
+     required this.level,
+     required this.color,
+   });
+ 
+   final CellularMark mark;
++  final X55Sample? x55;
+   final int level;
+   final Color color;
+ 
+@@ -501,6 +509,15 @@
+         break;
+       case CellularMark.noService:
+         canvas.drawPath(_noServicePath, lit);
++        final sample = x55;
++        if (sample != null &&
++            !size.isEmpty &&
++            level == sample.reading.level &&
++            canvas.getLocalClipBounds().overlaps(
++              Offset.zero & const Size(_signalWidth, _grid),
++            )) {
++          sample.painted();
++        }
+       case CellularMark.unavailable:
+         canvas
+           ..drawRRect(_unavailableStem, lit)
+@@ -513,7 +530,10 @@
+ 
+   @override
+   bool shouldRepaint(_SignalPainter old) =>
+-      old.mark != mark || old.level != level || old.color != color;
++      old.mark != mark ||
++      old.level != level ||
++      old.color != color ||
++      old.x55 != x55;
+ }
+ 
+ // Wi-Fi ------------------------------------------------------------------
+@@ -1020,6 +1040,12 @@
+ 
+ enum _CellularSemanticState { connected, locked, unavailable, disconnected }
+ 
++final x55StatusProvider = StreamProvider.autoDispose<X55Sample?>((ref) {
++  return observeX55(() {
++    if (ref.mounted) ref.read(denialBridgeProvider).requestDisplayOn();
++  });
++});
++
+ /// The airplane or the cellular mark, then Wi-Fi while it is connected, each
+ /// with the gap to what follows.
+ class MobileConnectivityMarks extends LiveGatedConsumerWidget {
+@@ -1042,10 +1068,24 @@
+             ? lastMobile.unavailable()
+             : lastMobile;
+         final radioOffline = mobile.modemPath != null && !mobile.radioPowered;
++        // Never substitute a trial measurement for a SIM or a live bearer.
++        final allowX55 =
++            lastMobile.simPresence != MobileSimPresence.present &&
++            lastMobile.simPath == null &&
++            !lastMobile.locked &&
++            !lastMobile.registered &&
++            !lastMobile.connected;
+         if (radioOffline || !mobile.showCellular) {
+           return (
+             radioOffline: radioOffline,
+-            showCellular: false,
++            allowX55: allowX55,
++            // With no modem on the daily kernel, show unavailable. A known
++            // empty slot still follows the ordinary Denial visibility rule.
++            showCellular:
++                !radioOffline &&
++                mobile.modemPath == null &&
++                lastMobile.simPresence == MobileSimPresence.unknown &&
++                allowX55,
+             mark: CellularMark.unavailable,
+             level: 0,
+             technology: '',
+@@ -1065,6 +1105,7 @@
+             : _CellularSemanticState.disconnected;
+         return (
+           radioOffline: false,
++          allowX55: allowX55,
+           showCellular: true,
+           mark: mark.mark,
+           level: mark.level,
+@@ -1076,6 +1117,9 @@
+     final airplaneMode =
+         ref.watch(airplaneModeProvider.select((state) => state.enabled)) ||
+         cellular.radioOffline;
++    final x55 = !airplaneMode && cellular.allowX55
++        ? ref.watch(x55StatusProvider).asData?.value
++        : null;
+     final foreground = color ?? context.shellColors.textPrimary;
+     final metrics = StatusRowMetrics(scale);
+     return Row(
+@@ -1085,6 +1129,21 @@
+           Semantics(
+             label: 'Airplane mode',
+             child: _AirplaneGlyph(metrics: metrics, color: foreground),
++          ),
++          SizedBox(width: metrics.groupGap),
++        ] else if (x55 != null) ...[
++          Semantics(
++            excludeSemantics: true,
++            label: x55.reading.label(
++              Localizations.maybeLocaleOf(context)?.languageCode == 'zh',
++            ),
++            child: SignalGlyph(
++              mark: CellularMark.noService,
++              level: x55.reading.level,
++              x55: x55,
++              height: metrics.iconHeight,
++              color: foreground,
++            ),
+           ),
+           SizedBox(width: metrics.groupGap),
+         ] else if (cellular.showCellular) ...[

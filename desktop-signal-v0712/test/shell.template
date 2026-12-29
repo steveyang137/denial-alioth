@@ -1,0 +1,53 @@
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart' show Icons;
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import 'mobile_network_snapshot.dart';
+import 'shade_live_scope.dart';
+import 'x55_status.dart';
+
+class ShellText {
+  static const base = TextStyle();
+}
+
+extension on BuildContext {
+  get shellColors => (textPrimary: const Color(0xffffffff),);
+  get l10n => (
+    mobileConnected: 'Connected',
+    simLocked: 'SIM locked',
+    mobileUnavailable: 'Unavailable',
+    mobileDisconnected: 'Disconnected',
+  );
+}
+
+class BatteryStatus {
+  const BatteryStatus();
+}
+
+const _batteryWidth = 24.0;
+
+class BatteryMark extends SizedBox {
+  const BatteryMark({required BatteryStatus status, double scale = 1, Color? color})
+      : super(width: _batteryWidth, height: 13);
+}
+
+class BatteryIconMark extends BatteryMark {
+  const BatteryIconMark({required super.status, super.scale, super.color});
+}
+
+class _Bridge {
+  void requestDisplayOn() => throw StateError('no platform calls in fixtures');
+}
+
+final denialBridgeProvider = Provider((_) => _Bridge());
+final airplaneModeProvider = Provider((_) => (enabled: false,));
+final mobileNetworkProvider = Provider<AsyncValue<MobileNetworkSnapshot>>(
+  (_) => const AsyncData(MobileNetworkSnapshot()),
+);
+final networkConnectivityProvider = Provider((_) {
+  final ({int strength})? wifi = null;
+  return (snapshot: (connectedNetwork: wifi,),);
+});

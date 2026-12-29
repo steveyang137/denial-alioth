@@ -20,9 +20,10 @@ LIBRARIES = {
     "radio-flow": ("bundle_flow.py", "flow_library"),
     "radio-power": ("bundle_power.py", "power_library"),
     "radio-dwell": ("bundle_power.py", "dwell_library"),
+    "radio-status": ("bundle_status.py", "status_library"),
 }
 TRAY_RUNS = {"radio-tray", "radio-settle"}
-POWER_RUNS = {"radio-power", "radio-dwell"}
+POWER_RUNS = {"radio-power", "radio-dwell", "radio-status"}
 RECORDS = {
     name: json.loads((FIXTURES / f"k40-x55-{name}.json").read_text())
     for name in LIBRARIES
@@ -51,7 +52,7 @@ class RadioRecords(unittest.TestCase):
             self.assertEqual(phone["OEM_SET"], record["oem_set_sha256"])
             self.assertEqual(phone["RADIO_MODULES"], record["modules_sha256"])
             self.assertEqual(record["ram_image_sha256"], start["ram_image_sha256"])
-            group = {"radio-settle": "radio-tray", "radio-dwell": "radio-power"}.get(name, name)
+            group = "radio-power" if name in POWER_RUNS else {"radio-settle": "radio-tray"}.get(name, name)
             for module, digest in record["modules_sha256"].items():
                 self.assertEqual(locks[f"out/alioth-x55-{group}-v1/{module}"], digest)
             if name != "radio":
@@ -105,7 +106,7 @@ class RadioRecords(unittest.TestCase):
             timings = {"radio": (34633, 61), "radio-pr": (34597, 61),
                        "radio-iid3": (3650, 61), "radio-tray": (3578, 52),
                        "radio-settle": (3607, 52), "radio-flow": (4043, 61),
-                       "radio-power": (4028, 59), "radio-dwell": (4024, 58)}
+                       "radio-power": (4028, 59), "radio-dwell": (4024, 58), "radio-status": (3987, 52)}
             self.assertEqual((ready["ms"], ready["announcements"]), timings[name])
             self.assertEqual((ready["sent"], ready["hello"]), (0, 2))
             first = phases(record, "card")[0]["ms"]
@@ -313,9 +314,10 @@ class RadioRecords(unittest.TestCase):
             r = RECORDS[name]
             queries = [row for row in r["reports"] if "txn" in row]
             self.assertEqual([q["txn"] for q in queries], list(range(1, 28)))
+            measure = name == "radio-status"
             for offset, action, mode in ((0, "lower", "shutting_down"),
                                          (8, "enable", "low_power"),
-                                         (16, "scan", "online")):
+                                         (16, "signal" if measure else "scan", "online")):
                 group = queries[offset:offset + 8]
                 self.assertEqual([q["phase"] for q in group],
                                  ["card", "physical", "mode"] * 2 + ["serving", action])
@@ -330,7 +332,8 @@ class RadioRecords(unittest.TestCase):
                     self.assertEqual(group[7]["result"], "ok")
             self.assertEqual([q["phase"] for q in queries[-3:]], ["serving", "signal", "strength"])
             end, = phases(r, "finished")
-            self.assertTrue(all(end[k] for k in ("lower_sent", "enable_sent", "scan_sent", "empty_confirmed")))
+            self.assertTrue(all(end[k] for k in ("lower_sent", "enable_sent", "empty_confirmed")))
+            self.assertIs(end["scan_sent"], not measure)
             for row in (end, phases(r, "ipcr")[-1]):
                 self.assertEqual((row["sent"], row["answers"]), (27, 27))
 
@@ -404,7 +407,46 @@ class RadioRecords(unittest.TestCase):
         self.assertNotIn("lte_rsrp", strength)
         self.assertTrue(phases(r, "finished")[0]["received_power"])
         self.assertFalse(any(phases(old, "finished")[0]["received_power"]
-                             for name, old in QUERIED.items() if name != "radio-dwell"))
+                             for name, old in QUERIED.items() if name not in ("radio-dwell", "radio-status")))
+
+    def test_status_two_fresh_measurements_without_scan(self):
+        old, new = RECORDS["radio-dwell"], RECORDS["radio-status"]
+        for key in ("ram_image_sha256", "boot_b_before_and_after_sha256", "modules_sha256",
+                    "oem_set_sha256", "pr_set_sha256"):
+            self.assertEqual(new[key], old[key])
+        for record in (old, new):
+            final, = phases(record, "pr_final")
+            self.assertEqual((final["completed"], final["stat_done"], final["resume_control"]), (8, 3, 6))
+        self.assertEqual(next(q["ms"] for q in phases(new, "transfer") if q["amss"]), 2484)
+        queries = [row for row in new["reports"] if "txn" in row]
+        self.assertEqual(Counter(q["result"] for q in queries), {"ok": 27})
+        self.assertFalse(phases(new, "scan"))
+        self.assertGreaterEqual(queries[16]["ms"] - queries[15]["ms"], 62000)
+        self.assertEqual([(q["txn"], q["registration"], q["radios"]) for q in phases(new, "serving")[-2:]],
+                         [(23, "searching", "lte"), (25, "searching", "lte")])
+        readings = phases(new, "signal")
+        self.assertEqual([(q["txn"], q["ms"], q["lte_rsrp"], q["lte_rssi"]) for q in readings],
+                         [(24, 81922, -90, -68), (26, 90048, -90, -68)])
+        self.assertEqual(readings[1]["ms"] - readings[0]["ms"], 8126)
+        strength, = phases(new, "strength")
+        self.assertEqual((strength["txn"], strength["lte_rssi"]), (27, -68))
+
+    def test_status_drawn_evidence_is_aggregate_and_channel_is_gone(self):
+        new = RECORDS["radio-status"]
+        self.assertTrue(new["wake_permitted"])
+        for key, file in (("ui_patch_sha256", "0010-x55-status.patch"), ("ui_reader_sha256", "x55_status.dart")):
+            data = (ROOT / "desktop-signal-v0712" / file).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), new[key])
+        self.assertEqual(new["ui_aot_sha256"], "de01c49dc09ff5662528c39756ce2afb74feb949b746fa7cb09f4dd0c6d0cbaa")
+        status, = phases(new, "status")
+        self.assertEqual(set(status), {"utc", "phase", "published", "drawn", "cleared"})
+        self.assertEqual((status["published"], status["drawn"], status["cleared"]), (2, 2, True))
+        self.assertEqual([row["phase"] for row in new["reports"][-7:]],
+                         ["status", "finished", "pr_final", "ram_clear", "clean", "return", "daily"])
+        self.assertTrue(phases(new, "finished")[0]["received_power"])
+        self.assertIs(phases(new, "daily")[0]["status_absent"], True)
+        limits = (-115, -105, -95, -85)
+        self.assertEqual([sum(q["lte_rsrp"] >= lim for lim in limits) for q in phases(new, "signal")], [3, 3])
 
     def test_verifying_files_does_not_mean_delivering_them(self):
         record = RECORDS["radio-pr"]
