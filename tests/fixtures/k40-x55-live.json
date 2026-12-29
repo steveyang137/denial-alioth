@@ -39,6 +39,184 @@
         "pilot_files": false,
         "daily_service_installed": false
       }
+    },
+    {
+      "date": "2026-12-29",
+      "modules_sums_sha256": "f71904e209d30a2f4f9b666fad46669b443bf532f6164c8d21161b72787804eb",
+      "service_sha256": "074255df1a38de701dcba89f21816829db144ab689453481a8bee2c07925ead3",
+      "events": [
+        "verified pilot=1",
+        "generic_idle",
+        "pcie",
+        "sealed",
+        "controller_bhi",
+        "amss",
+        "first_signal rsrp=-88",
+        "progress readings=12",
+        "progress readings=24",
+        "longest_gap milliseconds=5170",
+        "erased",
+        "withdrawn readings=35",
+        "pilot_complete",
+        "clean"
+      ],
+      "after_stop": {
+        "phase": 5,
+        "fault": 0,
+        "vectors": 0,
+        "iommu": "DMA",
+        "bound": false,
+        "generic_users": 0,
+        "generic_bindings": 0,
+        "mhi_net": false,
+        "private_mount": false,
+        "search_path_restored": true,
+        "link_speed_errno": 22,
+        "battery_percent": 92,
+        "battery_decic": 290,
+        "usb_online": true
+      },
+      "after_reboot": {
+        "power4": true,
+        "slot": "b",
+        "pcie2": "disabled",
+        "domain2_devices": 0,
+        "board_module": false,
+        "pilot_files": false,
+        "daily_service_installed": false
+      }
     }
-  ]
+  ],
+  "ordinary_boot": {
+    "date": "2026-12-29",
+    "slot": "b",
+    "power4": true,
+    "trial": false,
+    "modules_sums_sha256": "f71904e209d30a2f4f9b666fad46669b443bf532f6164c8d21161b72787804eb",
+    "service_sha256": "074255df1a38de701dcba89f21816829db144ab689453481a8bee2c07925ead3",
+    "unit_sha256": "dd2be512cd1df28ec2e5361cdd95af9b13ac0a602012663dc7eefbca631ccd83",
+    "shell_aot_sha256": "e4c261cae0befe7fdf64a556c211673548748cafbc0a8462ac4c47ede1f7b2d5",
+    "enabled": true,
+    "active": true,
+    "restarts": 0,
+    "autologin": "live",
+    "fallback": "signal",
+    "compositor": "pattern",
+    "mapped_ui": "live",
+    "monotonic_ms": {
+      "verified": 16343,
+      "generic_idle": 17232,
+      "pcie": 17232,
+      "sealed": 18643,
+      "amss": 23170,
+      "first_signal": 100403
+    },
+    "board": {
+      "phase": 5,
+      "fault": 0,
+      "vectors": 4,
+      "dedicated": true,
+      "generic_users": 0,
+      "generic_bindings": 0,
+      "iommu": "DMA",
+      "mhi_net": false,
+      "search_path_restored": true
+    },
+    "fresh_pairs": [
+      {
+        "from": 2,
+        "to": 3,
+        "rsrp_dbm": -81
+      },
+      {
+        "from": 82,
+        "to": 83,
+        "rsrp_dbm": -81
+      }
+    ],
+    "interval": {
+      "from": 92,
+      "to": 122,
+      "span_ms": 154930,
+      "min_ms": 5150,
+      "median_ms": 5160,
+      "max_ms": 5170,
+      "rsrp_dbm": [
+        -81,
+        -81
+      ],
+      "battery_decic": [
+        290,
+        290
+      ],
+      "usb_online": true
+    },
+    "counters": [
+      {
+        "sequence": 132,
+        "sent": 679,
+        "answers": 679,
+        "rsrp_dbm": -81
+      },
+      {
+        "sequence": 133,
+        "sent": 684,
+        "answers": 684,
+        "rsrp_dbm": -81
+      },
+      {
+        "sequence": 134,
+        "sent": 689,
+        "answers": 689,
+        "rsrp_dbm": -81
+      },
+      {
+        "sequence": 135,
+        "sent": 694,
+        "answers": 694,
+        "rsrp_dbm": -81
+      },
+      {
+        "sequence": 136,
+        "sent": 699,
+        "answers": 699,
+        "rsrp_dbm": -81
+      },
+      {
+        "sequence": 137,
+        "sent": 704,
+        "answers": 704,
+        "rsrp_dbm": -81
+      }
+    ],
+    "screen": {
+      "independent_read_seen_in_first_window": false,
+      "subsequent_check_dpms_on": false,
+      "status_readable": true,
+      "sequence": 16,
+      "rsrp_dbm": -81,
+      "paint_receipts": false
+    },
+    "idle_sample": {
+      "display_off_at_start": true,
+      "start_s": 1248,
+      "end_s": 1308,
+      "cpu_delta_ns": 2328225000,
+      "cpu_percent_single_core": 3.87,
+      "memory_bytes": [
+        314220544,
+        314445824
+      ],
+      "max_swap_bytes": 0,
+      "temperature_decic": [
+        290,
+        290
+      ],
+      "sequence": [
+        223,
+        234
+      ],
+      "service_restarts": 0
+    }
+  }
 }

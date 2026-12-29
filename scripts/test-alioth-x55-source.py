@@ -18,7 +18,7 @@ HOST = (
     "radio_ram_build", "radio_ram_transport", "radio_ram_service", "radio_ram_probe",
     "radio_flow", "radio_flow_replay", "radio_power_build", "radio_power_probe", "radio_power_wire",
     "radio_status_probe", "radio_status_wire",
-    "live_board", "live_ipcr", "live_monitor", "live_runtime",
+    "live_board", "live_ipcr", "live_monitor", "live_runtime", "live_pair", "live_record",
 )
 # The other methods in these test files use a kernel tree, images or modules.
 METHODS = {

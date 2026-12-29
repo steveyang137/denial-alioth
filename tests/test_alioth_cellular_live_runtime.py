@@ -449,11 +449,47 @@ class Runtime(unittest.TestCase):
         self.assertIn("no-sim not_registered lte -114", saved[-1])
         self.assertFalse(self.pending.exists())
         self.assertFalse(self.area.exists())
+        self.assertEqual([c["readings"] for e, c in self.log if e == "progress"], [12, 24, 36])
+        self.assertEqual([c["milliseconds"] for e, c in self.log if e == "longest_gap"], [5000])
         self.assertEqual(self.log[-2:], [("pilot_complete", {}), ("clean", {})])
         self.assertEqual([kind for kind, _ in peer.sent if kind in ("enable", "lower", "scan")],
                          ["lower", "enable"])
         self.assertEqual(peer.closed, len(peer.sent))
         self.assertLess(peer.now, 310)
+
+    def test_pilot_rejects_stale_final_or_intermittent_readings(self):
+        t = self.t
+        now = [3000]
+        t.update(PILOT=True, time=SimpleNamespace(CLOCK_BOOTTIME=7,
+                 clock_gettime_ns=lambda _: now[0] * 1_000_000))
+        with t["status_channel"]({}) as (_, fd):
+            r = t["Reading"](fd)
+            for _ in range(23):
+                r.update("not_registered", -90)
+                now[0] += 5000
+            with self.assertRaisesRegex(t["TrialStop"], "insufficient_readings"):
+                r.verify_pilot()
+            r.update("searching", -91)
+            now[0] += 11999
+            r.verify_pilot()
+            now[0] += 1
+            with self.assertRaisesRegex(t["TrialStop"], "stale_pilot"):
+                r.verify_pilot()
+            r.update("searching", -88)
+            now[0] += 5000
+            r.update("searching", -87)
+            with self.assertRaisesRegex(t["TrialStop"], "stale_pilot"):
+                r.verify_pilot()
+
+    def test_pilot_reports_only_known_controller_stages(self):
+        t = self.t
+        t.update(PILOT=True)
+        t["emit"](phase="probe", driver="unknown")
+        t["emit"](phase="probe", driver="bhi")
+        t["emit"](phase="probe", driver="check_pbl")
+        t.update(PILOT=False)
+        t["emit"](phase="probe", driver="bhi")
+        self.assertEqual(self.log, [("controller_bhi", {}), ("controller_check_pbl", {})])
 
     def test_late_mission_does_not_reserve_five_minutes_for_a_scan(self):
         peer = MONITOR["Peer"](finish=1)

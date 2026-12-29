@@ -151,7 +151,7 @@ def take_module(name, *args):
 class Reading:
     def __init__(self, directory):
         self.directory = directory
-        self.sequence = self.stamp = 0
+        self.sequence = self.stamp = self.max_gap_ms = 0
         self.valid = False
 
     def clear(self):
@@ -167,6 +167,8 @@ class Reading:
         ensure(type(registration) is str and registration in STATUS_STATES and
                type(rsrp) is int and -140 <= rsrp <= -44 and self.sequence < 2147483647 and
                self.stamp < stamp < 10**16, "reading")
+        if PILOT and self.sequence:
+            self.max_gap_ms = max(self.max_gap_ms, stamp - self.stamp)
         self.sequence += 1
         self.stamp = stamp
         data = f"X55v2 {self.sequence} {stamp} no-sim {registration} lte {rsrp}\n".encode("ascii")
@@ -177,6 +179,17 @@ class Reading:
         self.valid = True
         if self.sequence == 1:
             event("first_signal", **({"rsrp": rsrp} if PILOT else {}))
+        elif PILOT and self.sequence % 12 == 0:
+            event("progress", readings=self.sequence)
+
+    def verify_pilot(self):
+        # An early burst followed by stale bars cannot pass a live test.
+        # Count the final interval only until sampling stopped, before teardown.
+        ensure(PILOT and self.sequence >= 24, "insufficient_readings")
+        age = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000 - self.stamp
+        gap = max(age, self.max_gap_ms)
+        event("longest_gap", milliseconds=gap)
+        ensure(age >= 0 and gap < 12000, "stale_pilot")
 
 
 def observe(guard, reading, handles, path):
@@ -196,7 +209,12 @@ def observe(guard, reading, handles, path):
     attached_board()
     ensure(search_path() == bytes(FW_ROOT), "search_missing")
     take_module("alioth_x55_pci", "alioth_sdx55m=1")
-    live_monitor(handles, guard, publish, reading.clear, ready)
+    try:
+        live_monitor(handles, guard, publish, reading.clear, ready)
+    except NormalStop as reason:
+        if PILOT and reason.args == ("pilot_complete",):
+            reading.verify_pilot()
+        raise
 
 
 def bring_up(guard, reading):
@@ -353,8 +371,6 @@ def run_live():
                     reading.clear()
                     event("withdrawn", readings=reading.sequence)
         except NormalStop as reason:
-            if PILOT and reason.args == ("pilot_complete",):
-                ensure(reading.sequence >= 24, "insufficient_readings")
             event(reason.args[0])
             release()
 

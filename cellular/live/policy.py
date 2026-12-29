@@ -50,6 +50,8 @@ def event(name, **counts):
 def emit(**record):
     if record.get("phase") == "ram_clear" and record.get("buffers_zero") is True:
         event("erased")
+    if PILOT and record.get("phase") == "probe" and record.get("driver") in PHASES:
+        event("controller_" + record["driver"])
 
 
 def safe_directory(path, uid=0):

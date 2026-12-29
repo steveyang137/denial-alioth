@@ -139,6 +139,76 @@ void main() {
 
   for (final row in [shell.bar, shell.lock]) {
     testWidgets(
+      'power4 normal boot and display resume on ${row.runtimeType}',
+      (tester) async {
+        // Replay the measured startup delay, observed power and median
+        // interval from tests/fixtures/k40-x55-live.json. Intermediate
+        // publication times and the screen-off window are synthetic.
+        final reader = Reader()
+          ..now = 20000
+          ..line = null;
+        await shell.show(tester, view(reader, row));
+        await shell.verifyInk(tester, 0, unavailable: true);
+        for (var i = 0; i < 8; i++) {
+          reader.now += 10000;
+          await advance(tester, const Duration(seconds: 10));
+        }
+        expect(reader.now, 100000);
+        expect(shell.signal(tester).x55, isNull);
+
+        void publish(int seq) {
+          final stamp = 100400 + (seq - 1) * 5160;
+          reader.line = 'X55v2 $seq $stamp no-sim searching lte -81\n';
+        }
+
+        // The first publication comes just after an idle poll. The next
+        // visible poll picks up the most recent file, not a queued history.
+        publish(1);
+        reader.now += 5200;
+        await advance(tester, const Duration(milliseconds: 5200));
+        publish(2);
+        reader.now += 4800;
+        await advance(tester, const Duration(milliseconds: 4800));
+        expect(shell.signal(tester).x55!.reading.sequence, 2);
+        publish(3);
+        reader.now += 1000;
+        await advance(tester, second);
+        expect(shell.signal(tester).x55!.reading.sequence, 3);
+        expect(
+          find.bySemanticsLabel(
+            'No SIM, not registered, LTE signal 4 of 4, -81 dBm',
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('4G'), findsNothing);
+        await shell.verifyInk(tester, 4);
+
+        final state = tester.binding.handleAppLifecycleStateChanged;
+        state(AppLifecycleState.inactive);
+        state(AppLifecycleState.hidden);
+        state(AppLifecycleState.paused);
+        final paused = reader.polls;
+        publish(16);
+        reader.now = 181000;
+        await tester.pump(const Duration(seconds: 70));
+        expect(reader.polls, paused);
+        state(AppLifecycleState.hidden);
+        state(AppLifecycleState.inactive);
+        state(AppLifecycleState.resumed);
+        await advance(tester, Duration.zero);
+        expect(shell.signal(tester).x55!.reading.sequence, 16);
+        await shell.verifyInk(tester, 4);
+
+        // Even an unchanged four-bar file expires on its original deadline.
+        reader.now = 189800;
+        await advance(tester, const Duration(milliseconds: 8800));
+        expect(shell.signal(tester).x55, isNull);
+        await shell.verifyInk(tester, 0, unavailable: true);
+        await shell.remove(tester);
+      },
+    );
+
+    testWidgets(
       'v2 late start, changing power and withdrawal on ${row.runtimeType}',
       (tester) async {
         final r = Reader()..line = null;
