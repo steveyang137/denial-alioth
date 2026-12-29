@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+&{/} {
+    aliases {};
+    virtual-phy {
+        compatible = "test,live-phy";
+        status = "disabled";
+    };
+    providers {
+        compatible = "simple-bus";
+        regulator-5 {
+            compatible = "regulator-fixed";
+            phandle = <0x8901>;
+            regulator-name = "vreg_l5a_0p88";
+            regulator-min-microvolt = <880000>;
+            regulator-max-microvolt = <880000>;
+        };
+        regulator-9 {
+            compatible = "regulator-fixed";
+            phandle = <0x8902>;
+            regulator-name = "vreg_l9a_1p2";
+            regulator-min-microvolt = <1200000>;
+            regulator-max-microvolt = <1200000>;
+        };
+        reference {
+            vdda-phy-supply = <0x8901>;
+            vdda-pll-supply = <0x8902>;
+        };
+        pcie2-default-state {
+            phandle = <0x8903>;
+            perst-pins { pins = "gpio85"; };
+            clkreq-pins { pins = "gpio86"; };
+            wake-pins { pins = "gpio87"; };
+        };
+    };
+};
+&{/pcie@10000000} {
+    linux,pci-domain = <2>;
+    status = "disabled";
+    pcie@1 {
+        reg = <0x800 0 0 0 0>;
+        device_type = "pci";
+        #address-cells = <3>;
+        #size-cells = <2>;
+        ranges;
+        bus-range = <1 255>;
+    };
+};

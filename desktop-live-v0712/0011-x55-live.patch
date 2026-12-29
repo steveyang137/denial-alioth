@@ -1,0 +1,41 @@
+--- a/plugins/denial_desktop/lib/src/widgets/shade/x55_status.dart
++++ b/plugins/denial_desktop/lib/src/widgets/shade/x55_status.dart
+@@ -3,6 +3,9 @@
+ import 'dart:io';
+ 
+ import 'package:flutter/scheduler.dart';
++import 'package:flutter/widgets.dart' show AppLifecycleListener;
++
++part 'x55_live.dart';
+ 
+ // Only the temporary no-SIM boot publishes this file. Never invoke a modem
+ // method, infer registration from power, or expose a network switch here.
+@@ -101,7 +104,7 @@
+ 
+ final _wakeOnce = X55WakeOnce();
+ 
+-Stream<X55Sample?> observeX55(void Function() displayOn) {
++Stream<X55Sample?> _observeTrial(void Function() displayOn) {
+   return x55Status(
+     enabled: () => File(_bootMarker).exists(),
+     read: _readStatus,
+@@ -123,15 +126,16 @@
+   X55Sample._(this.reading, this._acknowledge);
+ 
+   final X55Reading reading;
+-  final Future<void> Function(X55Sample) _acknowledge;
++  final Future<void> Function(X55Sample)? _acknowledge;
+   bool _queued = false;
+ 
+   // Called by the signal painter only after drawing the bars and cross.
+   void painted() {
+-    if (_queued) return;
++    final acknowledge = _acknowledge;
++    if (_queued || acknowledge == null) return;
+     _queued = true;
+     SchedulerBinding.instance.addPostFrameCallback((_) {
+-      unawaited(_acknowledge(this));
++      unawaited(acknowledge(this));
+     });
+   }
+ }

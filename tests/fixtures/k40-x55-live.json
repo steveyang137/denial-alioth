@@ -1,0 +1,44 @@
+{
+  "device": "xiaomi,alioth",
+  "kernel": "7.2.0 power4",
+  "pilots": [
+    {
+      "date": "2026-12-29",
+      "modules_sums_sha256": "f71904e209d30a2f4f9b666fad46669b443bf532f6164c8d21161b72787804eb",
+      "service_sha256": "e771a0eac3faf109c0684873d7bebb5cdd2723d284822bbeb64b7b9eac04c590",
+      "events": [
+        "verified pilot=1",
+        "withdrawn readings=0",
+        "failed_pci_slot",
+        "emergency_cleanup"
+      ],
+      "after_stop": {
+        "phase": 5,
+        "fault": 0,
+        "vectors": 0,
+        "pci": "17cb:0306",
+        "subsystem": "17cb:010c",
+        "speed_gt_s": 8,
+        "width": 2,
+        "iommu": "DMA",
+        "driver_override": "alioth-x55-pci",
+        "bound": false,
+        "generic_registered": true,
+        "generic_users": 0,
+        "generic_bindings": 0,
+        "mhi_net": false,
+        "private_mount": false,
+        "search_path_restored": true
+      },
+      "after_reboot": {
+        "power4": true,
+        "slot": "b",
+        "pcie2": "disabled",
+        "domain2_devices": 0,
+        "board_module": false,
+        "pilot_files": false,
+        "daily_service_installed": false
+      }
+    }
+  ]
+}

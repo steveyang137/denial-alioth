@@ -1,3 +1,12 @@
+f71904e209d30a2f4f9b666fad46669b443bf532f6164c8d21161b72787804eb  out/alioth-x55-live-v1/SHA256SUMS
+38e5024069b89e4a8d3e67ac71998100f25f4e3e001eff7aa95e6bc23ead67da  out/alioth-x55-live-v1/alioth_ipcr.ko
+6875ad9130f5aca1ba2e0427ecf26f647e85364e5304e4da5822f198013ecef2  out/alioth-x55-live-v1/alioth_sahara.ko
+f6adaf1e1995281f21db20b97efe5f5626976f0341ce0af07e159841cc217be9  out/alioth-x55-live-v1/alioth_x55_board.ko
+f25cbc8d715904be8352c3b8ecaac7ac857366876decb0420df7303a87474b7b  out/alioth-x55-live-v1/alioth_x55_pci.ko
+828045a5c7918b4006816518e9f08572e46688a6b43ce661f63a41fcf0e3dfa5  out/alioth-x55-live-v1/manifest.json
+1a8c2dce63b90659fc0062d22b627a19540ba7fa90124e65ee3c4bf9f25239f1  out/alioth-x55-service-v1/SHA256SUMS
+dd2be512cd1df28ec2e5361cdd95af9b13ac0a602012663dc7eefbca631ccd83  out/alioth-x55-service-v1/alioth-x55-live.service
+5ca8d2d64cfe19dec950d020dbbd3c81ceefc4c293afa967cd65e6c99688db35  out/alioth-x55-service-v1/service.py
 0b6611122a4d00d629b22f14755513d1ae5abdba9e165144a3362588e363eb9c  out/alioth-x55-probe-v1/SHA256SUMS
 09f776f1636792b3cc5e672919882865bb2372e3160425c2e3c39a5a73360e77  out/alioth-x55-probe-v1/alioth-7.2.0-x55-probe-v1.img
 3ebda8cf793d0dbbaf1cfc6f28feeda0285c7903999c2864e3137f674e6f9534  out/alioth-x55-probe-v1/inputs.sha256

@@ -1,0 +1,350 @@
+--- a/alioth_ipcr.c
++++ b/alioth_ipcr.c
+@@ -1,10 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* One K40 X55M, one RAM boot, standard QRTR messages over channels 20/21.
++/* One K40 X55M, standard QRTR messages over channels 20/21.
+  * Keep this link separate from the AP's QRTR clients (including WLAN).
+  */
+ #include <linux/capability.h>
+ #include <linux/device.h>
+ #include <linux/hex.h>
++#include <linux/ktime.h>
+ #include <linux/mhi.h>
+ #include <linux/module.h>
+ #include <linux/qrtr.h>
+@@ -133,10 +134,9 @@
+ 	return len;
+ }
+ 
+-/* The only accepted TLV is the fixed DMS Online request, subject to two
+- * independent dual-slot checks and a single-use latch.
+- * "drop" just discards the local wait and reply, including on timeout.
+- * It never cancels a transaction over the air or restores the scan budget.
++/* Only guarded temporary low power and online settings can carry a TLV.
++ * Monitoring permits only read requests. Dropping an outstanding query
++ * invalidates the session, without transmitting a cancellation.
+  */
+ static ssize_t query_store(struct device_driver *drv, const char *buf, size_t n)
+ {
+@@ -277,5 +277,5 @@
+ };
+ module_mhi_driver(radio_driver);
+ 
+-MODULE_DESCRIPTION("K40 isolated SIM status and no-SIM signal trial");
++MODULE_DESCRIPTION("K40 isolated no-SIM signal monitor");
+ MODULE_LICENSE("GPL");
+--- a/ipcr-wire.h
++++ b/ipcr-wire.h
+@@ -1,5 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+-/* Point-to-point QRTR for the K40's one temporary IPCR link. No shared
++/* Point-to-point QRTR for the K40's dedicated IPCR link. No shared
+  * name service, forwarding, bindable socket or user-supplied destination.
+  * Wire formats follow net/qrtr/{af_qrtr,ns}.c and uapi/linux/qrtr.h.
+  */
+@@ -28,7 +28,8 @@
+ 	struct ipcr_route routes[MAX_ROUTES];
+ 	u32 count, node, ports[SERVICES], pending[SERVICES];
+ 	u32 hellos, announcements, requests, responses, ignored;
+-	bool selected, active, empty, online, scanned;
++	u64 signal_ns;
++	bool selected, active, empty, online, monitoring;
+ 	bool attempted, physical, clear, blocked;
+ 	bool low_attempted, unregistered, rechecking;
+ 	u32 stage, samples, mode;
+@@ -253,7 +254,7 @@
+ 
+ static void ipcr_clear(struct ipcr_session *s)
+ {
+-	if (s->active && (s->index != NAS || s->message == 0x24))
++	if (s->active)
+ 		pr_inhibit(s);
+ 	s->active = false;
+ 	s->length = 0;
+@@ -263,15 +264,15 @@
+ /* Only fixed, single-use transitions with fresh UIM, DMS and NAS evidence. */
+ static int ipcr_request(struct ipcr_session *s, const u8 *q, u32 n, u8 *out)
+ {
+-	int k, len;
+-	u16 txn, msg;
++	int k, len, rc;
++	u16 txn, msg, expected = s->txn == 65535 ? 1 : s->txn + 1;
+ 
+ 	if (n != 8 && n != 12)
+ 		return -EINVAL;
+ 	k = ipcr_index(q[0]);
+ 	txn = get_unaligned_le16(q + 2);
+ 	msg = get_unaligned_le16(q + 4);
+-	if (q[1] || !txn || txn <= s->txn || !pr_valid_query(k, q, n, msg))
++	if (q[1] || txn != expected || !pr_valid_query(k, q, n, msg))
+ 		return -EINVAL;
+ 	if (s->active)
+ 		return -EBUSY;
+@@ -280,7 +281,8 @@
+ 			return -EAGAIN;
+ 		s->selected = true;
+ 	}
+-	if (s->requests >= 27 || s->pending[k] >= 10)
++	if (s->pending[k] >= 10 || s->requests == ~0U ||
++	    (!s->monitoring && s->requests >= 24))
+ 		return -EDQUOT;
+ 	if (msg == 0x2e) {
+ 		if (!pr_can_request(s) || s->attempted)
+@@ -294,13 +296,11 @@
+ 				return -EPERM;
+ 			s->attempted = true;
+ 		}
+-	} else if (msg == 0x21) {
+-		if (!pr_can_request(s) || !s->online)
+-			return -EPERM;
+-		s->scanned = true;
+-	}
++	}
++	rc = pr_before(s, k, msg);
++	if (rc)
++		return rc;
+ 	ipcr_clear(s);
+-	pr_before(s, k, msg);
+ 	s->active = true;
+ 	s->requests++;
+ 	s->index = k;
+@@ -310,6 +310,29 @@
+ 			  s->ports[k], ++s->pending[k] == 5, n - 1);
+ 	memcpy(out + 32, q + 1, n - 1);
+ 	return len;
++}
++
++/* The fifth unconfirmed frame requests RESUME_TX. Only that service's
++ * matching remote endpoint can restore credit. pr_route screens control
++ * notifications shared with a waiting configuration transfer first.
++ */
++static int ipcr_resume_target(const struct ipcr_session *s, const struct ipcr_frame *p)
++{
++	u32 k;
++
++	if (!s->selected || p->kind != QRTR_TYPE_RESUME_TX || p->size < 20 ||
++	    p->confirm || p->node != s->node || p->to != HOST_NODE ||
++	    get_unaligned_le32(p->body) != QRTR_TYPE_RESUME_TX ||
++	    get_unaligned_le32(p->body + 4) != s->node)
++		return -1;
++	for (k = 0; k < SERVICES; k++) {
++		if (s->pending[k] < 5 || get_unaligned_le32(p->body + 8) != s->ports[k])
++			continue;
++		if ((p->port == s->ports[k] && p->dest == LOCAL_PORT + k) ||
++		    (p->port == QRTR_PORT_CTRL && p->dest == QRTR_PORT_CTRL))
++			return k;
++	}
++	return -1;
+ }
+ 
+ /* A return value above zero is the size of a required protocol response. */
+@@ -347,12 +370,12 @@
+ 	}
+ 	if (!s->selected || p.node != s->node || p.to != HOST_NODE)
+ 		goto ignore;
+-	if (p.kind == QRTR_TYPE_RESUME_TX && p.size >= 20 &&
+-	    get_unaligned_le32(b) == QRTR_TYPE_RESUME_TX &&
+-	    get_unaligned_le32(b + 4) == s->node) {
+-		for (k = 0; k < SERVICES; k++)
+-			if (get_unaligned_le32(b + 8) == s->ports[k])
+-				s->pending[k] = 0;
++	if (p.kind == QRTR_TYPE_RESUME_TX) {
++		int target = ipcr_resume_target(s, &p);
++
++		if (target < 0)
++			goto ignore;
++		s->pending[target] = 0;
+ 		return 0;
+ 	}
+ 	if (p.kind != QRTR_TYPE_DATA || p.dest < LOCAL_PORT || p.dest >= LOCAL_PORT + SERVICES)
+--- a/pr-gates.h
++++ b/pr-gates.h
+@@ -1,11 +1,17 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+-/* Two identical, complete observations and an immediately preceding
+- * serving-system reply are required for each single-use operation.
++/* Two matching, full observations plus serving status guard each DMS
++ * request and entry to monitoring. Once read-only, each fresh observation
++ * and serving status permits exactly one signal query, never a DMS write.
+  */
++static bool pr_complete(const struct ipcr_session *s)
++{
++	return !s->stage && s->empty && s->physical && s->clear && !s->blocked &&
++		s->samples == (s->monitoring ? 1U : 2U);
++}
++
+ static bool pr_can_request(const struct ipcr_session *s)
+ {
+-	return !s->stage && s->empty && s->physical && s->clear && s->samples == 2 &&
+-		s->unregistered && !s->blocked && !s->scanned;
++	return !s->monitoring && pr_complete(s) && s->unregistered;
+ }
+ 
+ static void pr_forget(struct ipcr_session *s)
+@@ -21,42 +27,52 @@
+ 	s->blocked = true;
+ }
+ 
+-static void pr_before(struct ipcr_session *s, u32 k, u16 msg)
++/* Called under radio_lock only for a well-formed whitelisted request. */
++static int pr_before(struct ipcr_session *s, u32 k, u16 msg)
+ {
+-	/* A trial already online may recheck both groups before searching. */
+-	if (k == UIM && msg == 0x2f && s->online && pr_can_request(s) &&
+-	    !s->attempted && !s->rechecking) {
+-		s->rechecking = true;
++	if (s->blocked)
++		return -EPERM;
++	if (k == DMS && msg == 0x2e) {
++		/* The one-shot latches were checked and spent by ipcr_request. */
+ 		pr_forget(s);
++	} else if (k == UIM && msg == 0x2f) {
++		/* A modem initially online must still supply a fresh second pair. */
++		if (s->online && pr_can_request(s) && !s->attempted && !s->rechecking) {
++			s->rechecking = true;
++			pr_forget(s);
++		}
++		if (s->stage || s->samples >= (s->monitoring ? 1U : 2U))
++			return -EPERM;
++		if (s->monitoring) {
++			u64 now = ktime_get_ns();
++
++			if (now < s->signal_ns || now - s->signal_ns < 2000000000ULL)
++				return -EAGAIN;
++		}
++		s->clear = s->online = s->empty = s->physical = false;
++		s->stage = 1;
++	} else if (k == UIM && msg == 0x47) {
++		if (s->stage != 2 || !s->empty)
++			return -EPERM;
++		s->stage = 3;
++	} else if (k == DMS && msg == 0x2d) {
++		if (s->stage != 4 || !s->physical)
++			return -EPERM;
++		s->stage = 5;
++	} else if (k == NAS && msg == 0x24) {
++		if (!pr_complete(s) || s->unregistered)
++			return -EPERM;
++	} else if (k == NAS && msg == 0x4f) {
++		if (!pr_complete(s) || !s->online || !s->unregistered ||
++		    (!s->attempted && !s->rechecking))
++			return -EPERM;
++		s->monitoring = true;
++		s->signal_ns = ktime_get_ns();
++		pr_forget(s);
++	} else {
++		return -EINVAL;
+ 	}
+-	s->unregistered = false;
+-	if (s->blocked)
+-		return;
+-	if (msg == 0x2e || msg == 0x21) {
+-		pr_forget(s);
+-		return;
+-	}
+-	if (k == UIM) {
+-		if (msg == 0x2f) {
+-			if (s->stage || s->samples >= 2) {
+-				pr_inhibit(s);
+-				return;
+-			}
+-			s->clear = s->online = false;
+-			s->empty = false;
+-			s->physical = false;
+-			s->stage = 1;
+-		} else {
+-			s->physical = false;
+-			s->stage = s->stage == 2 ? 3 : 0;
+-		}
+-	} else if (k == DMS) {
+-		s->online = false;
+-		s->clear = false;
+-		s->stage = s->stage == 4 ? 5 : 0;
+-	} else if (s->stage || s->samples == 1) {
+-		pr_inhibit(s);
+-	}
++	return 0;
+ }
+ 
+ static bool pr_physical(const u8 *value, u32 n)
+@@ -79,7 +95,7 @@
+ 	u32 offset = 7, seen[8] = {}, mode = ~0U;
+ 	bool success = false, value = false;
+ 
+-	if (s->blocked || s->scanned)
++	if (s->blocked)
+ 		return;
+ 	while (offset < n) {
+ 		u32 tag, len;
+@@ -100,16 +116,6 @@
+ 			if (len != 4)
+ 				goto bad;
+ 			success = !get_unaligned_le32(v);
+-			/* Even optional signal queries must honour restrictions. */
+-			switch (get_unaligned_le16(v + 2)) {
+-			case 69:
+-			case 79:
+-			case 82:
+-			case 83:
+-			case 98:
+-			case 115:
+-				goto bad;
+-			}
+ 		} else if (s->index == NAS && s->message == 0x24 && tag == 1) {
+ 			value = len >= 5 && len == 5U + v[4] && (v[0] == 0 || v[0] == 2);
+ 		} else if (s->index == UIM && tag == 0x10) {
+@@ -126,14 +132,15 @@
+ 		}
+ 		offset += len;
+ 	}
+-	if (s->index == NAS && s->message != 0x24)
+-		return;
++	/* A failed query, including a signal error, ends this session.
++	 * A valid success with no power TLV is simply a missing reading.
++	 */
+ 	if (!success)
+ 		goto bad;
+-	if (s->index == NAS) {
+-		if (!value)
++	if (s->index == NAS && s->message == 0x24) {
++		if (!value || !pr_complete(s))
+ 			goto bad;
+-		s->unregistered = s->samples == 2 && !s->stage;
++		s->unregistered = true;
+ 	} else if (s->index == UIM) {
+ 		if (!value)
+ 			goto bad;
+@@ -150,7 +157,7 @@
+ 		if (s->stage != 5 || !s->empty || !s->physical ||
+ 		    (mode != 0 && mode != 1 && mode != 3 && mode != 5) ||
+ 		    (s->samples && s->mode != mode) ||
+-		    ((s->attempted || s->rechecking) && mode != 0) ||
++		    ((s->monitoring || s->attempted || s->rechecking) && mode != 0) ||
+ 		    (s->low_attempted && !s->attempted && mode != 1))
+ 			goto bad;
+ 		s->mode = mode;
+@@ -172,5 +179,5 @@
+ 		return false;
+ 	return (k == UIM && (msg == 0x2f || msg == 0x47)) ||
+ 		(k == DMS && msg == 0x2d) ||
+-		(k == NAS && (msg == 0x20 || msg == 0x21 || msg == 0x24 || msg == 0x4f));
++		(k == NAS && (msg == 0x24 || msg == 0x4f));
+ }
+--- a/pr-transport.h
++++ b/pr-transport.h
+@@ -183,9 +183,12 @@
+ 			return true;
+ 		}
+ 		if (control && peer->unconfirmed >= 5) {
+-			if (waiting) {
++			/* A control-port reply cannot distinguish file and QMI
++			 * flows to the same remote port. Grant neither credit.
++			 */
++			if (waiting || ipcr_resume_target(&radio_state, p) >= 0) {
+ 				files.flow.ambiguous++;
+-				return false;
++				return true;
+ 			}
+ 			waiting = peer;
+ 		}

@@ -1,0 +1,26 @@
+[Unit]
+Description=Alioth no-SIM LTE status (power4)
+After=systemd-user-sessions.service NetworkManager.service systemd-logind.service
+Conflicts=systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service
+Before=systemd-hibernate.service systemd-hybrid-sleep.service systemd-suspend-then-hibernate.service
+ConditionPathExists=!/var/lib/alioth-x55-live/pending
+ConditionPathExists=!/run/alioth-x55-owner
+ConditionPathExists=!/sys/firmware/devicetree/base/chosen/denial,x55-boot
+ConditionPathExists=/opt/alioth-live-0.7.12/session.py
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /opt/alioth-x55-live-v1/service.py run
+ExecStopPost=/usr/bin/python3 -IB /opt/alioth-x55-live-v1/service.py reap
+Restart=no
+TimeoutStopSec=70
+KillMode=mixed
+UMask=0077
+LimitCORE=0
+LimitMEMLOCK=256M
+MemorySwapMax=0
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+StandardInput=null
+
+[Install]
+WantedBy=multi-user.target
