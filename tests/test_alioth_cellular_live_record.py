@@ -126,8 +126,36 @@ class LiveRecord(unittest.TestCase):
         self.assertEqual(idle["max_swap_bytes"], 0)
         self.assertEqual(idle["service_restarts"], 0)
         self.assertTrue(counters[-1]["sequence"] < idle["sequence"][0] < idle["sequence"][1])
-        # Delivery and desktop reads do not constitute a physical display observation.
-        self.assertIs(BOOT["screen"]["paint_receipts"], False)
+
+    def test_hour_and_locked_display_resume(self):
+        """UI consumption is independent of the service check and of physical pixels."""
+        hour = BOOT["after_hour"]
+        self.assertGreaterEqual(hour["uptime_s"][0], 3600)
+        self.assertEqual(hour["service_restarts"], 0)
+        self.assertEqual(hour["max_swap_bytes"], 0)
+        a = BOOT["idle_sample"]["sequence"][-1]
+        for now, seq, dbm in zip(hour["uptime_s"], hour["sequence"], hour["rsrp_dbm"], strict=True):
+            self.assertGreater(now, BOOT["idle_sample"]["end_s"])
+            self.assertGreater(seq, a)
+            self.assertTrue(-140 <= dbm <= -44)
+            a = seq
+        screen = BOOT["screen"]
+        self.assertIs(screen["paint_receipts"], False)
+        self.assertIs(screen["independent_read_seen_in_first_window"], False)
+        self.assertIs(screen["subsequent_check_dpms_on"], False)
+        wake = screen["single_wake"]
+        self.assertIs(wake["before_dpms_on"], False)
+        self.assertIs(wake["active_and_locked"], True)
+        self.assertIs(wake["after_dpms_on"], True)
+        self.assertIs(wake["still_locked"], True)
+        self.assertIs(wake["reader_matches_mapped_live_ui"], True)
+        self.assertGreaterEqual(wake["threshold_distinct_files_read"], 2)
+        pair = wake["post_readback"]
+        self.assertTrue(a < pair["from"] < pair["to"])
+        self.assertTrue(-140 <= pair["rsrp_dbm"] <= -44)
+        self.assertIs(screen["after_timeout"]["dpms_on"], False)
+        self.assertIs(screen["after_timeout"]["active_and_locked"], True)
+        self.assertIs(screen["after_timeout"]["reading_present"], True)
 
 
 if __name__ == "__main__":

@@ -195,7 +195,27 @@
       "status_readable": true,
       "sequence": 16,
       "rsrp_dbm": -81,
-      "paint_receipts": false
+      "paint_receipts": false,
+      "single_wake": {
+        "before_dpms_on": false,
+        "active_and_locked": true,
+        "after_dpms_on": true,
+        "still_locked": true,
+        "threshold_distinct_files_read": 2,
+        "reader_matches_mapped_live_ui": true,
+        "battery_decic": 280,
+        "post_readback": {
+          "from": 965,
+          "to": 966,
+          "rsrp_dbm": -81
+        }
+      },
+      "after_timeout": {
+        "dpms_on": false,
+        "active_and_locked": true,
+        "reading_present": true,
+        "battery_decic": 280
+      }
     },
     "idle_sample": {
       "display_off_at_start": true,
@@ -217,6 +237,36 @@
         234
       ],
       "service_restarts": 0
+    },
+    "after_hour": {
+      "uptime_s": [
+        3689,
+        3695,
+        3701
+      ],
+      "sequence": [
+        695,
+        697,
+        698
+      ],
+      "rsrp_dbm": [
+        -81,
+        -81,
+        -81
+      ],
+      "battery_decic": [
+        280,
+        280,
+        280
+      ],
+      "service_restarts": 0,
+      "memory_bytes": [
+        314003456,
+        314040320,
+        314032128
+      ],
+      "max_swap_bytes": 0,
+      "display_off_at_start": true
     }
   }
 }
